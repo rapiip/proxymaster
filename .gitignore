@@ -1,0 +1,25 @@
+node_modules/
+.next/
+.env*
+!.env.example
+*.tsbuildinfo
+*.dump
+.local/
+coverage/
+*.log
+playwright-report/
+test-results/
+
+*.mpm
+*.pem
+
+# Local credentials, database exports and editor state
+*.key
+*.pfx
+*.p12
+*.pgpass
+.pgpass
+initial-login.xml
+.DS_Store
+Thumbs.db
+.idea/

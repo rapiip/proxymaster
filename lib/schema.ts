@@ -1,0 +1,129 @@
+import { z } from "zod";
+import { isIP } from "node:net";
+export const protocols = [
+    "http",
+    "https",
+    "socks4",
+    "socks4a",
+    "socks5",
+  ] as const,
+  kinds = [
+    "Unknown",
+    "Residential",
+    "Datacenter",
+    "ISP",
+    "Mobile",
+    "Static",
+    "Rotating",
+  ] as const;
+const str = z.string().trim().max(150),
+  num = (min: number, max: number) => z.coerce.number().int().min(min).max(max);
+export const id = z.uuid(),
+  ids = z.array(id).max(50000),
+  name = str.min(1);
+export const address = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .transform((s) => s.replace(/^\[([^\]]+)\]$/, "$1"))
+  .refine(
+    (s) =>
+      !!isIP(s) ||
+      /^(?=.{1,253}$)(?![\d.]+$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(
+        s,
+      ),
+    "Invalid hostname or IP",
+  );
+export const bulk = z
+  .object({
+    gid: id.nullable(),
+    provider: str,
+    kind: z.enum(kinds),
+    country: str,
+    code: z
+      .string()
+      .regex(/^([A-Za-z]{2})?$/)
+      .toUpperCase(),
+    city: str,
+    isp: str,
+    asn: str,
+    notes: z.string().max(4000),
+    tags: z.array(name).max(64),
+    weight: num(1, 10000),
+    enabled: z.boolean(),
+    monitor: z.boolean(),
+    minutes: num(1, 43200).nullable(),
+  })
+  .partial();
+const secret = z
+  .string()
+  .max(255)
+  .regex(/^[^\x00-\x1f\x7f]*$/);
+export const proxy = bulk
+  .extend({
+    name: str.optional(),
+    host: address,
+    protocol: z.enum(protocols).default("http"),
+    port: num(1, 65535),
+    username: secret.refine((s) => !s.includes(":")).optional(),
+    password: secret.optional(),
+    clear: z.boolean().optional(),
+  })
+  .refine((p) => !p.password || p.username, "A password requires a username")
+  .refine(
+    (p) => !p.protocol.startsWith("socks4") || !p.password,
+    "SOCKS4 only supports a user ID",
+  );
+export type ProxyInput = z.infer<typeof proxy>;
+export const settings = z.object({
+  app: name.default("My Proxy Manager"),
+  timezone: name
+    .refine((v) => {
+      try {
+        new Intl.DateTimeFormat("en", { timeZone: v });
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Unknown timezone")
+    .default("UTC"),
+  theme: z.enum(["dark", "light"]).default("dark"),
+  language: z.enum(["en", "id"]).default("en"),
+  url: z.url().default("https://api.ipify.org?format=json"),
+  connect: num(1, 30).default(6),
+  timeout: num(1, 90).default(15),
+  retries: num(0, 4).default(1),
+  concurrency: num(1, 32).default(6),
+  monitor: z.boolean().default(true),
+  minutes: num(1, 43200).default(5),
+  threshold: num(1, 20).default(3),
+  slow: num(1, 60000).default(1500),
+  recover: z.boolean().default(true),
+  hours: num(1, 168).default(12),
+  provider: z.enum(["off", "ipwho", "ipinfo"]).default("ipwho"),
+  geo: z.url().default("https://ipwho.is/"),
+});
+export type Settings = z.infer<typeof settings>;
+export const profile = z.object({
+  name,
+  gid: id.nullable(),
+  strategy: z.enum([
+    "Round robin",
+    "Random",
+    "Lowest latency",
+    "Failover",
+    "Weighted random",
+  ]),
+  unstable: z.boolean(),
+  max: num(0, 100),
+  cooldown: num(0, 86400),
+  retries: num(0, 20),
+  sticky: z.boolean(),
+  primary: id.nullable(),
+});
+export type Profile = z.infer<typeof profile>;
+export const list = (key: string) =>
+  (process.env[key] || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);

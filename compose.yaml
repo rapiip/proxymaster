@@ -1,0 +1,61 @@
+name: my-proxy-manager
+x-app: &app
+  image: my-proxy-manager:local
+  init: true
+  environment:
+    DATABASE_URL: postgresql://manager_app:${APP_DB_PASSWORD:?run npm run setup}@db:5432/${APP_DB_NAME:-manager}
+    MASTER_KEY: ${MASTER_KEY:?missing key}
+    APP_ORIGIN: ${APP_ORIGIN:?missing origin}
+    CHECK_URLS: ${CHECK_URLS}
+    GEO_URLS: ${GEO_URLS}
+    PRIVATE_PROXY_CIDRS: ${PRIVATE_PROXY_CIDRS:-}
+    LOGIN_LIMIT: ${LOGIN_LIMIT:-8}
+    ADMIN_NAME: ${ADMIN_NAME:-admin}
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: manager
+      POSTGRES_DB: manager
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U manager -d manager"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *app
+    build: .
+    environment:
+      DATABASE_URL: postgresql://manager:${POSTGRES_PASSWORD:?missing database password}@db:5432/${APP_DB_NAME:-manager}
+      PROVISION_RUNTIME_PASSWORD: ${APP_DB_PASSWORD}
+    command: ["npm", "run", "migrate"]
+    depends_on:
+      db: { condition: service_healthy }
+  web:
+    <<: *app
+    pull_policy: never
+    restart: unless-stopped
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  worker:
+    <<: *app
+    pull_policy: never
+    restart: unless-stopped
+    command: ["node", "--import", "tsx", "scripts/worker.ts"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+volumes:
+  postgres: {}

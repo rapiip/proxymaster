@@ -1,0 +1,63 @@
+{
+  "name": "my-proxy-manager",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1",
+    "build": "next build --webpack",
+    "start": "next start",
+    "lint": "eslint app ui lib scripts tests proxy.ts",
+    "typecheck": "next typegen && tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts",
+    "worker": "tsx scripts/worker.ts",
+    "migrate": "tsx scripts/admin.ts migrate",
+    "admin": "tsx scripts/admin.ts admin",
+    "seed": "tsx scripts/admin.ts seed",
+    "setup": "node scripts/setup.mjs",
+    "e2e": "tsx tests/e2e.ts",
+    "backup": "node scripts/backup.mjs backup",
+    "restore": "node scripts/backup.mjs restore",
+    "integration": "tsx --test tests/integration.ts",
+    "test:live": "tsx tests/live.ts"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^5.3.1",
+    "@tanstack/react-table": "^8.21.3",
+    "csv-parse": "^7.0.3",
+    "dotenv": "^18.0.10",
+    "ipaddr.js": "^2.5.0",
+    "lucide-react": "^1.89.0",
+    "next": "^16.5.1",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-hook-form": "^7.93.0",
+    "recharts": "^3.11.3",
+    "socks": "^2.8.11",
+    "tsx": "^4.23.15",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "eslint": "^10.16.0",
+    "eslint-config-next": "^16.5.1",
+    "playwright": "^1.65.2",
+    "prettier": "^3.10.2",
+    "typescript": "^5.9.3"
+  },
+  "description": "Self-hosted proxy inventory, health monitoring and rotation management",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rapiip/proxymaster.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rapiip/proxymaster/issues"
+  },
+  "homepage": "https://github.com/rapiip/proxymaster#readme"
+}
