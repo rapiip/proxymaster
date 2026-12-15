@@ -20,6 +20,7 @@ const initial = {
   gid: "",
   strategy: "Round robin",
   unstable: false,
+  reliable: false,
   max: 0,
   cooldown: 0,
   retries: 1,
@@ -27,7 +28,7 @@ const initial = {
   primary: "",
 };
 export function Rotation() {
-  const { sys, run } = useApp(),
+  const { sys, run, t } = useApp(),
     { data, error } =
       useData<{ id: string; name: string; config: Data }[]>("profiles"),
     [v, set] = useState<Data>(initial),
@@ -50,15 +51,23 @@ export function Rotation() {
     ["max", "Maximum current failures", "number"],
     ["cooldown", "Cooldown after failure (seconds)", "number"],
     ["retries", "Alternative selections (retries)", "number"],
+    ["reliable", "Verified stable only (high uptime)", "checkbox"],
     ["unstable", "Also allow unstable proxies", "checkbox"],
     ["sticky", "Keep selection while eligible", "checkbox"],
   ];
+  const updateProfile = (next: Data) => {
+    if (next.reliable && !v.reliable) next.unstable = false;
+    else if (next.unstable && !v.unstable) next.reliable = false;
+    set(next);
+  };
   return (
     <div className="stack">
       <Panel title={id ? "Edit rotation" : "New rotation"}>
         <p>
-          Only enabled, healthy proxies qualify by default. Set weights in the
-          proxy editor. Retry choices are ordered alternatives for the caller.
+          Only enabled, healthy proxies qualify by default. Enable Verified
+          stable only to restrict selection to proxies meeting your Settings
+          reliability thresholds (≥{sys.settings.reliableUptime}% uptime, ≥
+          {sys.settings.reliableChecks} checks).
         </p>
         <form
           onSubmit={(e) => {
@@ -76,7 +85,7 @@ export function Rotation() {
             }, "Profile saved");
           }}
         >
-          <Fields fields={fields} value={v} set={set} />
+          <Fields fields={fields} value={v} set={updateProfile} />
           {v.strategy === "Failover" && (
             <ProxyPicker
               value={String(v.primary || "")}
@@ -104,7 +113,10 @@ export function Rotation() {
           <article key={p.id}>
             <div>
               <b>{p.name}</b>
-              <small>{String(p.config.strategy)}</small>
+              <small>
+                {String(p.config.strategy)}
+                {p.config.reliable ? " · " + t("Verified only") : ""}
+              </small>
             </div>
             <div className="row">
               {["Preview five", "Select next", "Release and select"].map(
@@ -131,7 +143,7 @@ export function Rotation() {
               <button
                 onClick={() => {
                   edit(p.id);
-                  set(p.config);
+                  set({ ...initial, ...p.config });
                   window.scrollTo(0, 0);
                 }}
               >
@@ -192,6 +204,11 @@ export function SettingsView() {
       ["threshold", "Failures before offline", "number"],
       ["slow", "Slow connection threshold (ms)", "number"],
     ],
+    reliability: [
+      ["reliableUptime", "Verified minimum uptime (%)", "number"],
+      ["reliableChecks", "Minimum checks before classifying", "number"],
+      ["watchUptime", "Watch minimum uptime (%)", "number"],
+    ],
     security: [["hours", "New session lifetime (hours)", "number"]],
     intelligence: [
       ["provider", "Provider adapter", ["off", "ipwho", "ipinfo"]],
@@ -220,6 +237,13 @@ export function SettingsView() {
               AES-256-GCM · External MASTER_KEY · {sys.loginLimit} login
               attempts per minute. Manage the key and login limit in the server
               environment.
+            </p>
+          )}
+          {title === "reliability" && (
+            <p>
+              Verified requires enabled + Healthy status, uptime at or above the
+              Verified minimum, and at least the minimum check count. Proxies
+              below the Watch minimum or Offline are marked Unreliable.
             </p>
           )}
           {title === "monitoring" && (

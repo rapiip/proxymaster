@@ -435,6 +435,104 @@ test("isolated PostgreSQL, API, worker and selection lifecycle", async (t) => {
       assert.ok((await request("events", { result: "Notice" })).count >= 1);
     },
   );
+  await t.test(
+    "reliability tiers, safe group promotion, verified export and reliable rotation",
+    async () => {
+      const s = (await request("system")).settings;
+      const safe = await request("save", {
+        proxy: { host: "safe.example", port: 8080, monitor: false },
+      });
+      const flaky = await request("save", {
+        proxy: { host: "flaky.example", port: 8080, monitor: false },
+      });
+      const fresh = await request("save", {
+        proxy: { host: "fresh.example", port: 8080, monitor: false },
+      });
+      const okResult = {
+        ok: true,
+        ip: "8.8.8.8",
+        latency: 80,
+        tcp: 20,
+        tls: 30,
+        ttfb: 70,
+        total: 80,
+        http: 200,
+        dns: "Resolved and pinned",
+        error: null,
+        geo: {},
+      };
+      const failResult = {
+        ok: false,
+        ip: null,
+        latency: null,
+        tcp: null,
+        tls: null,
+        ttfb: null,
+        total: 500,
+        http: null,
+        dns: "",
+        error: "TCP connection timeout",
+        geo: {},
+      };
+      await tx(async (c) => {
+        for (let i = 0; i < 5; i++) await record(c, safe.id, 0, okResult, s);
+        await record(c, flaky.id, 0, failResult, s);
+        await record(c, flaky.id, 0, okResult, s);
+        await record(c, flaky.id, 0, failResult, s);
+        await record(c, flaky.id, 0, okResult, s);
+        await record(c, flaky.id, 0, okResult, s);
+        await record(c, flaky.id, 0, okResult, s);
+        for (let i = 0; i < 2; i++) await record(c, fresh.id, 0, okResult, s);
+      });
+      const verifiedList = await request("inventory", {
+        filter: { reliability: "Verified" },
+      });
+      assert.equal(verifiedList.count, 1);
+      assert.equal(verifiedList.items[0].id, safe.id);
+      assert.equal(verifiedList.items[0].reliability, "Verified");
+      assert.equal(Number(verifiedList.items[0].uptime), 100);
+      assert.equal(verifiedList.tiers.Verified, 1);
+      const flakyDetail = await request("detail", { id: flaky.id });
+      assert.equal(flakyDetail.item.status, "Healthy");
+      assert.equal(flakyDetail.item.reliability, "Unreliable");
+      const freshDetail = await request("detail", { id: fresh.id });
+      assert.equal(freshDetail.item.reliability, "Collecting");
+      const ov = await request("overview");
+      assert.equal(ov.stats.verified, 1);
+      const promoted = await request("promote", { name: "Verified Safe" });
+      assert.equal(promoted.name, "Verified Safe");
+      assert.equal(promoted.moved, 1);
+      assert.equal(promoted.total, 1);
+      const promotedAgain = await request("promote", { gid: promoted.gid });
+      assert.equal(promotedAgain.moved, 0);
+      assert.equal(promotedAgain.total, 1);
+      const exported = await request("export", {
+        filter: { reliability: "Verified" },
+        format: "txt",
+        mode: "omit",
+        template: "url",
+      });
+      assert.equal(exported, "http://safe.example:8080");
+      await request("profile", {
+        name: "Verified Pool",
+        gid: null,
+        strategy: "Round robin",
+        unstable: false,
+        reliable: true,
+        max: 0,
+        cooldown: 0,
+        retries: 1,
+        sticky: false,
+        primary: null,
+      });
+      const prof = (await request("profiles")).find(
+        (p: { name: string }) => p.name === "Verified Pool",
+      );
+      const sel = await request("select", { id: prof.id, preview: true });
+      assert.equal(sel.eligible, 1);
+      assert.equal(sel.choices[0].id, safe.id);
+    },
+  );
   await t.test("database outage gives a sanitized 503", async () => {
     await pool.end();
     await request("system", {}, 503);

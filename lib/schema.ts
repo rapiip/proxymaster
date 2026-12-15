@@ -100,8 +100,14 @@ export const settings = z.object({
   slow: num(1, 60000).default(1500),
   recover: z.boolean().default(true),
   hours: num(1, 168).default(12),
+  reliableUptime: num(50, 100).default(95),
+  reliableChecks: num(1, 1000).default(5),
+  watchUptime: num(1, 99).default(70),
   provider: z.enum(["off", "ipwho", "ipinfo"]).default("ipwho"),
   geo: z.url().default("https://ipwho.is/"),
+}).refine((s) => s.watchUptime < s.reliableUptime, {
+  path: ["watchUptime"],
+  message: "Must be lower than verified uptime",
 });
 export type Settings = z.infer<typeof settings>;
 export const profile = z.object({
@@ -115,6 +121,7 @@ export const profile = z.object({
     "Weighted random",
   ]),
   unstable: z.boolean(),
+  reliable: z.boolean().default(false),
   max: num(0, 100),
   cooldown: num(0, 86400),
   retries: num(0, 20),

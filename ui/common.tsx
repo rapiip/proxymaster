@@ -36,6 +36,11 @@ export type Item = {
   tags: string[];
   gid: string | null;
   latency: number | null;
+  avg_latency?: number | null;
+  checks?: number | string;
+  passed?: number | string;
+  uptime?: number | string | null;
+  reliability?: string;
   ip: string | null;
   tested: string | null;
   group: string | null;
@@ -88,6 +93,7 @@ export type Page<T> = {
   count: number;
   countries: string[];
   providers: string[];
+  tiers?: Record<string, number>;
   stats: Data;
   trend: Point[];
   comparison: ({ id: string; name: string; checks: number } & Data)[];
@@ -103,7 +109,8 @@ export const protocols = ["http", "https", "socks4", "socks4a", "socks5"],
     "Static",
     "Rotating",
   ],
-  statuses = ["Healthy", "Unstable", "Offline", "Unknown"];
+  statuses = ["Healthy", "Unstable", "Offline", "Unknown"],
+  reliabilities = ["Verified", "Watch", "Unreliable", "Collecting"] as const;
 export const labels = [
   "Overview",
   "Proxy Manager",

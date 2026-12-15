@@ -1,6 +1,11 @@
 import { pool } from "./db";
 import { escapeLike, where } from "./inventory";
-import { id, ids, list } from "./schema";
+import { id, ids, list, settings, type Settings } from "./schema";
+import {
+  reliabilities,
+  reliabilityOrderSql,
+  reliabilitySql,
+} from "./reliability";
 import { z } from "zod";
 const rows = async (sql: string, args: unknown[] = []) =>
   (await pool.query(sql, args)).rows;
@@ -36,24 +41,35 @@ export async function system() {
     loginLimit: Number(process.env.LOGIN_LIMIT || 8),
   };
 }
-export async function overview() {
-  const [stats, health, countries, recent, events, trend, metrics] =
+export async function overview(s: Settings = settings.parse({})) {
+  const tierExpr = reliabilitySql("$1", "$2", "$3");
+  const [stats, health, reliability, countries, recent, events, trend, metrics] =
     await Promise.all([
       rows(
         `select count(*)::int total,count(*) filter(where enabled)::int active,count(*) filter(where not enabled)::int inactive,count(*) filter(where status='Offline')::int failed,count(*) filter(where status='Unknown')::int unknown,count(distinct nullif(coalesce(nullif(code,''),country),''))::int countries,max(success) success,max(tested) tested,count(*) filter(where enabled and monitor)::int monitored from proxies`,
       ),
       rows("select status,count(*)::int n from proxies group by status"),
       rows(
+        `select ${tierExpr} as tier,count(*)::int n from inventory group by 1`,
+        [s.reliableChecks, s.reliableUptime, s.watchUptime],
+      ),
+      rows(
         "select country,code,count(*)::int n from proxies group by country,code order by n desc",
       ),
-      rows("select * from inventory order by created desc limit 6"),
+      rows(
+        `select *,${tierExpr} as reliability from inventory order by created desc limit 6`,
+        [s.reliableChecks, s.reliableUptime, s.watchUptime],
+      ),
       rows("select * from events order by at desc limit 7"),
       historyTrend([]),
       aggregate([]),
     ]);
+  const verified =
+    reliability.find((x) => x.tier === "Verified")?.n ?? 0;
   return {
-    stats: { ...stats[0], ...metrics },
+    stats: { ...stats[0], ...metrics, verified },
     health,
+    reliability,
     countries,
     recent,
     events,
@@ -81,13 +97,17 @@ const historyTrend = (p: string[], hours = 24) =>
        and (cardinality($1::uuid[])=0 or pid=any($1)) group by 1 order by 1`,
     [p, hours],
   );
-const sorts = [
+const inventorySorts = [
   "name",
   "host",
   "port",
   "protocol",
   "status",
+  "reliability",
+  "uptime",
+  "checks",
   "latency",
+  "avg_latency",
   "created",
   "country",
   "provider",
@@ -95,17 +115,24 @@ const sorts = [
   "ip",
   "kind",
   "enabled",
-  "at",
+];
+const historySorts = [
+  "name",
+  "ip",
+  "latency",
   "tcp",
   "tls",
   "ttfb",
   "total",
   "http",
   "ok",
-  "event",
-  "result",
 ];
-export async function page(action: string, b: Record<string, unknown>) {
+const sorts = [...new Set([...inventorySorts, ...historySorts, "at", "event", "result"])];
+export async function page(
+  action: string,
+  b: Record<string, unknown>,
+  s: Settings = settings.parse({}),
+) {
   const offset = z
       .number()
       .int()
@@ -118,20 +145,62 @@ export async function page(action: string, b: Record<string, unknown>) {
       typeof b.sort === "string" && sorts.includes(b.sort) ? b.sort : "",
     dir = b.asc ? " asc" : " desc";
   let source = "",
+    selectCols = "*",
     sql = "true",
     values: unknown[] = [],
+    queryValues: unknown[] = [],
     order = "",
     extras: () => Promise<Record<string, unknown>> = async () => ({});
   if (action === "inventory") {
     source = "inventory";
-    ({ sql, values } = where(b.filter));
-    order = sorts.slice(0, 13).includes(sort) ? sort : "created";
-    extras = async () =>
-      (
-        await rows(
+    ({ sql, values } = where(b.filter, s));
+    const n = values.length;
+    const tierExpr = reliabilitySql(
+      "$" + (n + 1),
+      "$" + (n + 2),
+      "$" + (n + 3),
+    );
+    selectCols = "*," + tierExpr + " as reliability";
+    queryValues = [...values, s.reliableChecks, s.reliableUptime, s.watchUptime];
+    order =
+      sort === "reliability"
+        ? reliabilityOrderSql(tierExpr)
+        : inventorySorts.includes(sort)
+          ? sort
+          : "created";
+    const rawFilter =
+      b.filter && typeof b.filter === "object"
+        ? { ...(b.filter as Record<string, unknown>) }
+        : {};
+    delete rawFilter.reliability;
+    const base = where(rawFilter, s);
+    const bn = base.values.length;
+    const baseTier = reliabilitySql(
+      "$" + (bn + 1),
+      "$" + (bn + 2),
+      "$" + (bn + 3),
+    );
+    extras = async () => {
+      const [facets, tierRows] = await Promise.all([
+        rows(
           "select array_agg(distinct country) countries,array_agg(distinct provider) providers from proxies",
-        )
-      )[0];
+        ),
+        rows(
+          `select ${baseTier} as tier,count(*)::int n from inventory where ${base.sql} group by 1`,
+          [...base.values, s.reliableChecks, s.reliableUptime, s.watchUptime],
+        ),
+      ]);
+      const tiers: Record<string, number> = Object.fromEntries(
+        reliabilities.map((k) => [k, 0]),
+      );
+      let total = 0;
+      for (const r of tierRows) {
+        tiers[String(r.tier)] = Number(r.n);
+        total += Number(r.n);
+      }
+      tiers.total = total;
+      return { ...facets[0], tiers };
+    };
   } else if (action === "events") {
     source = "events";
     order = ["event", "result"].includes(sort) ? sort : "at";
@@ -145,27 +214,17 @@ export async function page(action: string, b: Record<string, unknown>) {
       values.push(z.string().parse(b.result));
       sql += " and result=$" + values.length;
     }
+    queryValues = values;
   } else {
     source =
       "(select t.*,p.name from tests t left join proxies p on p.id=t.pid) h";
-    order = [
-      "name",
-      "ip",
-      "latency",
-      "tcp",
-      "tls",
-      "ttfb",
-      "total",
-      "http",
-      "ok",
-    ].includes(sort)
-      ? sort
-      : "at";
+    order = historySorts.includes(sort) ? sort : "at";
     const p = ids.parse(b.ids || []);
     sql = b.direct
       ? "pid is null"
       : "pid is not null and (cardinality($1::uuid[])=0 or pid=any($1))";
     values = b.direct ? [] : [p];
+    queryValues = values;
     const hours = z.number().int().min(1).max(720).default(24).parse(b.hours);
     extras = async () => {
       if (b.direct) return { stats: {}, trend: [], comparison: [] };
@@ -184,7 +243,9 @@ export async function page(action: string, b: Record<string, unknown>) {
   }
   const [items, count, extra] = await Promise.all([
     rows(
-      "select * from " +
+      "select " +
+        selectCols +
+        " from " +
         source +
         " where " +
         sql +
@@ -195,17 +256,23 @@ export async function page(action: string, b: Record<string, unknown>) {
         size +
         " offset " +
         offset,
-      values,
+      queryValues,
     ),
     rows("select count(*)::int n from " + source + " where " + sql, values),
     extras(),
   ]);
   return { ...extra, items, count: count[0].n };
 }
-export async function detail(value: unknown) {
+export async function detail(value: unknown, s: Settings = settings.parse({})) {
   const pid = id.parse(value),
+    tierExpr = reliabilitySql("$2", "$3", "$4"),
     [item, stats, latest] = await Promise.all([
-      rows("select * from inventory where id=$1", [pid]),
+      rows(`select *,${tierExpr} as reliability from inventory where id=$1`, [
+        pid,
+        s.reliableChecks,
+        s.reliableUptime,
+        s.watchUptime,
+      ]),
       aggregate([pid]),
       rows(
         "select * from tests where pid=$1 order by at desc,id desc limit 1",

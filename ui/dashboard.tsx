@@ -23,6 +23,7 @@ import {
   flag,
   go,
   statuses,
+  reliabilities,
   type Item,
   type Point,
   type EventRow,
@@ -54,6 +55,7 @@ export function Graph({
 type Summary = {
   stats: Record<string, number | string | null>;
   health: { status: string; n: number }[];
+  reliability?: { tier: string; n: number }[];
   countries: { country: string; code: string; n: number }[];
   recent: Item[];
   events: EventRow[];
@@ -121,7 +123,12 @@ export function Overview(heading: { title: string; description: string }) {
               Activity,
               "Average uptime",
               pct(s.uptime),
-              s.failed + t(" offline, ") + s.unknown + t(" untested"),
+              (s.verified ?? 0) +
+                t(" verified, ") +
+                s.failed +
+                t(" offline, ") +
+                s.unknown +
+                t(" untested"),
             ],
             [
               Timer,
@@ -162,6 +169,51 @@ export function Overview(heading: { title: string; description: string }) {
       <div className="dashboard">
         {!empty && (
           <>
+            <Panel
+              wide
+              title="Reliability classification"
+              tools={
+                <button
+                  className="link"
+                  onClick={() => {
+                    sessionStorage.setItem("mpm_reliability", "Verified");
+                    go(1);
+                  }}
+                >
+                  {t("View verified")} <ArrowUpRight size={14} />
+                </button>
+              }
+            >
+              <div className="reliability-grid">
+                {reliabilities.map((tier) => {
+                  const n =
+                    d.reliability?.find((x) => x.tier === tier)?.n ?? 0;
+                  const note =
+                    tier === "Verified"
+                      ? `Healthy · ≥${sys.settings.reliableUptime}% · ≥${sys.settings.reliableChecks}x`
+                      : tier === "Watch"
+                        ? `≥${sys.settings.watchUptime}% / slow`
+                        : tier === "Unreliable"
+                          ? `<${sys.settings.watchUptime}% / Offline`
+                          : `<${sys.settings.reliableChecks} checks`;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      className={"reliability-card " + tier}
+                      onClick={() => {
+                        sessionStorage.setItem("mpm_reliability", tier);
+                        go(1);
+                      }}
+                    >
+                      <Status v={tier} />
+                      <strong>{n}</strong>
+                      <small>{note}</small>
+                    </button>
+                  );
+                })}
+              </div>
+            </Panel>
             <Panel
               title="Latency overview"
               tools={<small>{t("Last 24 hours")}</small>}

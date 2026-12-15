@@ -13,6 +13,7 @@ import {
   ArrowUpDown,
   Plus,
   Folder,
+  ShieldCheck,
 } from "lucide-react";
 import {
   api,
@@ -31,9 +32,11 @@ import {
   kinds,
   protocols,
   statuses,
+  reliabilities,
   go,
   human,
   ms,
+  pct,
   flag,
   type Data,
   type Item,
@@ -241,6 +244,102 @@ function Bulk({ close }: { close: () => void }) {
     </Modal>
   );
 }
+function PromoteModal({
+  count,
+  filter,
+  hasFilter,
+  close,
+}: {
+  count: number;
+  filter: Data;
+  hasFilter: boolean;
+  close: () => void;
+}) {
+  const { sys, run, notify, t } = useApp(),
+    existing = sys.groups.find((g) => g.name.toLowerCase() === "verified safe"),
+    [target, setTarget] = useState(existing ? existing.id : "__new__"),
+    [groupName, setGroupName] = useState("Verified Safe"),
+    [scope, setScope] = useState(hasFilter ? "filtered" : "all"),
+    [busy, wait] = useState(false);
+  return (
+    <Modal title="Save verified proxies" close={close}>
+      <p>
+        Criteria: Healthy · Uptime ≥ {sys.settings.reliableUptime}% · ≥{" "}
+        {sys.settings.reliableChecks} checks. Qualifying proxies ({count}) will
+        be saved into the selected safe group for easy export and rotation.
+      </p>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          wait(true);
+          void run(async () => {
+            const payload: Data =
+              target === "__new__"
+                ? { name: groupName.trim() }
+                : { gid: target };
+            if (scope === "filtered") payload.filter = filter;
+            const r = await api<{
+              gid: string;
+              name: string;
+              moved: number;
+              total: number;
+            }>("promote", payload);
+            notify(
+              r.moved > 0
+                ? `${r.moved} moved · ${r.total} verified saved in ${r.name}`
+                : `All ${r.total} verified proxies are already in ${r.name}`,
+            );
+            close();
+          }).finally(() => wait(false));
+        }}
+      >
+        <Select
+          label="Safe group"
+          value={target}
+          options={[
+            ["__new__", "+ " + t("Create new group")],
+            ...groupOptions(sys.groups),
+          ]}
+          set={setTarget}
+        />
+        {target === "__new__" && (
+          <label>
+            {t("New group name")}
+            <input
+              required
+              value={groupName}
+              onChange={(e) => setGroupName(e.target.value)}
+              placeholder="Verified Safe"
+            />
+          </label>
+        )}
+        {hasFilter && (
+          <Select
+            label="Scope of save"
+            value={scope}
+            options={[
+              ["filtered", t("Current filtered view") + " (" + count + ")"],
+              ["all", t("All verified proxies")],
+            ]}
+            set={setScope}
+          />
+        )}
+        <footer>
+          <button type="button" onClick={close}>
+            {t("Cancel")}
+          </button>
+          <button
+            className="primary"
+            disabled={busy || (target === "__new__" && !groupName.trim())}
+          >
+            <ShieldCheck size={16} />
+            {t("Save to group")}
+          </button>
+        </footer>
+      </form>
+    </Modal>
+  );
+}
 export function Inventory() {
   const {
       sys,
@@ -255,7 +354,15 @@ export function Inventory() {
       t,
       date,
     } = useApp(),
-    [filters, set] = useState<Record<string, string>>({}),
+    [filters, set] = useState<Record<string, string>>((): Record<string, string> => {
+      if (typeof window === "undefined") return {};
+      const preset = sessionStorage.getItem("mpm_reliability");
+      if (preset) {
+        sessionStorage.removeItem("mpm_reliability");
+        return { reliability: preset };
+      }
+      return {};
+    }),
     [page, setPage] = useState({ search, offset: 0 }),
     [sort, order] = useState("created"),
     [asc, dir] = useState(false),
@@ -268,7 +375,8 @@ export function Inventory() {
       enabled: true,
       ip: true,
     }),
-    [bulk, change] = useState(false);
+    [bulk, change] = useState(false),
+    [promote, setPromote] = useState(false);
   const move = (offset: number) => setPage({ search, offset });
   if (page.search !== search) move(0);
   const offset = page.offset;
@@ -315,6 +423,8 @@ export function Inventory() {
     "country",
     "group",
     "status",
+    "reliability",
+    "uptime",
     "latency",
     "tested",
     "provider",
@@ -341,6 +451,19 @@ export function Inventory() {
         return flag(p.code) + " " + (p.country || p.code || "—");
       case "status":
         return <Status v={p.status} />;
+      case "reliability":
+        return <Status v={p.reliability || "Collecting"} />;
+      case "uptime":
+        return p.uptime == null ? (
+          "—"
+        ) : (
+          <>
+            <b>{pct(p.uptime)}</b>
+            <small>
+              {p.passed ?? 0}/{p.checks ?? 0}
+            </small>
+          </>
+        );
       case "latency":
         return ms(p.latency);
       case "protocol":
@@ -423,11 +546,54 @@ export function Inventory() {
     set({ ...filters, [k]: v });
     move(0);
   };
+  const tiers = data?.tiers;
+  const verifiedCount = tiers?.Verified ?? 0;
+  const hasBaseFilter =
+    !!search ||
+    Object.entries(filters).some(([k, v]) => k !== "reliability" && !!v);
   return (
     <Panel
       title={t("Inventory") + (pending || !data ? "" : " (" + data.count + ")")}
-      tools={<button onClick={() => go(3)}>{t("Bulk import")}</button>}
+      tools={
+        <div className="row">
+          <button
+            className="primary"
+            disabled={!verifiedCount}
+            onClick={() => setPromote(true)}
+          >
+            <ShieldCheck size={16} />
+            {t("Save verified")} ({verifiedCount})
+          </button>
+          <button onClick={() => go(3)}>{t("Bulk import")}</button>
+        </div>
+      }
     >
+      <div className="tiers" role="group" aria-label={t("Reliability tiers")}>
+        <button
+          type="button"
+          className={!filters.reliability ? "tier active" : "tier"}
+          aria-pressed={!filters.reliability}
+          onClick={() => update("reliability", "")}
+        >
+          {t("All")} <span>{tiers?.total ?? data?.count ?? 0}</span>
+        </button>
+        {reliabilities.map((k) => (
+          <button
+            key={k}
+            type="button"
+            className={
+              "tier " + k + (filters.reliability === k ? " active" : "")
+            }
+            aria-pressed={filters.reliability === k}
+            onClick={() =>
+              update("reliability", filters.reliability === k ? "" : k)
+            }
+          >
+            <i />
+            {t(k)} <span>{tiers?.[k] ?? 0}</span>
+          </button>
+        ))}
+      </div>
       <div className="toolbar">
         <input
           type="search"
@@ -489,6 +655,7 @@ export function Inventory() {
               kind: kinds,
               gid: groupOptions(sys.groups),
               status: statuses,
+              reliability: [...reliabilities],
             }).map(([k, options]) => (
               <Select
                 key={k}
@@ -500,15 +667,21 @@ export function Inventory() {
               />
             ))}
             {Object.entries({
+              minUptime: "Min uptime (%)",
+              minChecks: "Min checks",
               min: "Min latency (ms)",
               max: "Max latency (ms)",
               from: "Created from",
               to: "Created through",
             }).map(([k, l]) => (
               <label key={k}>
-                {l}
+                {t(l)}
                 <input
-                  type={["min", "max"].includes(k) ? "number" : "date"}
+                  type={
+                    ["min", "max", "minUptime", "minChecks"].includes(k)
+                      ? "number"
+                      : "date"
+                  }
                   value={filters[k] || ""}
                   onChange={(e) => update(k, e.target.value)}
                 />
@@ -637,7 +810,15 @@ export function Inventory() {
       {!pending && (
         <Pager offset={offset} set={move} count={data?.count || 0} />
       )}
-      {bulk && <Bulk close={() => change(false)} />}{" "}
+      {bulk && <Bulk close={() => change(false)} />}
+      {promote && (
+        <PromoteModal
+          count={verifiedCount}
+          filter={filter}
+          hasFilter={hasBaseFilter}
+          close={() => setPromote(false)}
+        />
+      )}
       {menu && (
         <Modal title={menu.name} close={() => open(undefined)}>
           <div className="row">

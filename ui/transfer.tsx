@@ -11,6 +11,7 @@ import {
   ErrorBox,
   groupOptions,
   protocols,
+  reliabilities,
   type Choice,
   type Page,
   type Item,
@@ -179,12 +180,14 @@ export function ExportView() {
     [password, pw] = useState(""),
     [scope, choose] = useState(selected.length ? "Selection" : "All"),
     [healthy, health] = useState(false),
+    [reliability, setReliability] = useState(""),
     [groups, gs] = useState<string[]>([]),
     [countries, cs] = useState<string[]>([]),
     [types, ps] = useState<string[]>([]);
   const filter = {
     ids: scope === "Selection" ? selected : undefined,
     status: healthy ? "Healthy" : undefined,
+    reliability: reliability || undefined,
     groups: groups.length ? groups : undefined,
     countries: countries.length ? countries : undefined,
     protocols: types.length ? types : undefined,
@@ -240,6 +243,13 @@ export function ExportView() {
           options={["All", "Selection"]}
           value={scope}
           set={choose}
+        />
+        <Select
+          label="Reliability"
+          value={reliability}
+          blank="Any"
+          options={[...reliabilities]}
+          set={setReliability}
         />
         <label className="check">
           <input

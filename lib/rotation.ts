@@ -1,6 +1,6 @@
 import { randomInt } from "node:crypto";
 import { tx, check, log } from "./db";
-import { id, profile, type Profile } from "./schema";
+import { id, profile, settings, type Profile, type Settings } from "./schema";
 type Candidate = {
   id: string;
   name: string;
@@ -14,7 +14,10 @@ export function choose(
   sticky: string | null,
   rand = randomInt,
 ) {
-  check(items.length, "No eligible proxies. Check health, cooldown and group.");
+  check(
+    items.length,
+    "No eligible proxies. Check health, reliability, cooldown and group.",
+  );
   const held = items.find((x) => x.id === sticky);
   if (p.sticky && held) return held;
   switch (p.strategy) {
@@ -34,7 +37,11 @@ export function choose(
     }
   }
 }
-export async function rotation(action: string, b: Record<string, unknown>) {
+export async function rotation(
+  action: string,
+  b: Record<string, unknown>,
+  s: Settings = settings.parse({}),
+) {
   return tx(async (c) => {
     if (action === "profiles")
       return (await c.query("select * from profiles order by name")).rows;
@@ -44,12 +51,13 @@ export async function rotation(action: string, b: Record<string, unknown>) {
         await c.query("delete from profiles where id=$1", [id.parse(pid)]);
       } else {
         const p = profile.parse(b);
-        if (p.primary)
+        const normalized = p.reliable ? { ...p, unstable: false } : p;
+        if (normalized.primary)
           check(
             (
               await c.query(
                 "select id from proxies where id=$1 and ($2::uuid is null or gid=$2)",
-                [p.primary, p.gid],
+                [normalized.primary, normalized.gid],
               )
             ).rowCount,
             "Primary must belong to the selected pool",
@@ -57,12 +65,12 @@ export async function rotation(action: string, b: Record<string, unknown>) {
         if (pid)
           await c.query(
             "update profiles set name=$1,gid=$2,config=$3,cursor=0,sticky=null where id=$4",
-            [p.name, p.gid, p, pid],
+            [normalized.name, normalized.gid, normalized, pid],
           );
         else
           await c.query(
             "insert into profiles(name,gid,config) values($1,$2,$3)",
-            [p.name, p.gid, p],
+            [normalized.name, normalized.gid, normalized],
           );
       }
       await log(c, "Rotation profile changed");
@@ -77,8 +85,16 @@ export async function rotation(action: string, b: Record<string, unknown>) {
     const p = profile.parse(r.config);
     const candidates: Candidate[] = (
       await c.query(
-        `select id,name,weight,latency,host,port,protocol from inventory where enabled and (gid=$1 or $1::uuid is null) and (status='Healthy' or ($2 and status='Unstable')) and failures<=$3 and (failed is null or failed<=now()-$4*interval '1 second') order by created,id`,
-        [p.gid, p.unstable, p.max, p.cooldown],
+        `select id,name,weight,latency,host,port,protocol from inventory where enabled and (gid=$1 or $1::uuid is null) and (status='Healthy' or ($2 and not $5 and status='Unstable')) and failures<=$3 and (failed is null or failed<=now()-$4*interval '1 second') and (not $5 or (checks>=$6 and uptime>=$7)) order by created,id`,
+        [
+          p.gid,
+          p.unstable,
+          p.max,
+          p.cooldown,
+          p.reliable,
+          s.reliableChecks,
+          s.reliableUptime,
+        ],
       )
     ).rows;
     const preview = b.preview === true,

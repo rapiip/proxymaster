@@ -434,6 +434,9 @@ strong {
 .dashboard {
   grid-template-columns: minmax(0, 1.55fr) minmax(310px, 1fr);
 }
+.dashboard > .wide {
+  grid-column: 1 / -1;
+}
 .cards {
   grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
 }
@@ -556,6 +559,7 @@ meter {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
 .Healthy,
+.Verified,
 .Enabled,
 .Workeronline,
 .OK,
@@ -565,6 +569,7 @@ meter {
   color: var(--green);
 }
 .Unstable,
+.Watch,
 .Notice,
 .running,
 .queued,
@@ -572,12 +577,89 @@ meter {
   color: var(--amber);
 }
 .Offline,
+.Unreliable,
 .Failed,
 .failed,
 .Workeroffline,
 .danger,
 .error {
   color: var(--red);
+}
+.Collecting {
+  color: var(--muted);
+}
+.tiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.tier {
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: 20px;
+  font-size: 12.5px;
+  background: var(--bg);
+  color: var(--muted);
+}
+.tier span {
+  font-weight: 640;
+  padding: 1px 6px;
+  border-radius: 12px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.tier.active {
+  background: var(--soft);
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.tier.Verified.active {
+  border-color: var(--green);
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.tier.Watch.active {
+  border-color: var(--amber);
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+.tier.Unreliable.active {
+  border-color: var(--red);
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.reliability-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.reliability-card {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  min-height: 0;
+  justify-items: start;
+}
+.reliability-card strong {
+  font-size: 24px;
+  margin: 2px 0 0;
+  color: var(--fg);
+}
+.reliability-card small {
+  font-weight: 450;
+}
+.reliability-card.Verified {
+  border-color: color-mix(in srgb, var(--green) 42%, var(--border));
+}
+@media (min-width: 741px) {
+  .inventory-table td[data-column="name"] .link,
+  .inventory-table td[data-column="name"] small {
+    white-space: nowrap;
+  }
 }
 .error {
   padding: 10px;
@@ -1123,6 +1205,9 @@ dd dl {
   .dashboard,
   .fields {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .reliability-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .stack,
   .cards {

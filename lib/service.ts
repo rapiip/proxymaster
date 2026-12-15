@@ -63,13 +63,13 @@ export async function dispatch(
     case "system":
       return { ...(await system()), user: user.name, settings: s };
     case "overview":
-      return overview();
+      return overview(s);
     case "inventory":
     case "history":
     case "events":
-      return page(action, b);
+      return page(action, b, s);
     case "detail":
-      return detail(b.id);
+      return detail(b.id, s);
     case "save":
       return tx(async (c) => ({
         id: await save(
@@ -135,7 +135,7 @@ export async function dispatch(
       return { id: jid };
     }
     case "test": {
-      const f = where(b.filter);
+      const f = where(b.filter, s);
       check(b.all === true || f.values.length > 0, "Choose proxies");
       const r = await pool.query(
         "insert into jobs(kind,pid) select 'Test',id from inventory where enabled and " +
@@ -144,6 +144,68 @@ export async function dispatch(
         f.values,
       );
       return { queued: r.rowCount };
+    }
+    case "promote": {
+      const gid = id.optional().parse(b.gid),
+        groupName = gid ? "" : name.parse(b.name);
+      const rawFilter =
+        b.filter && typeof b.filter === "object"
+          ? { ...(b.filter as Record<string, unknown>) }
+          : {};
+      delete rawFilter.reliability;
+      const f = where({ ...rawFilter, reliability: "Verified" }, s);
+      return tx(async (c) => {
+        let target: { id: string; name: string } | undefined;
+        if (gid) {
+          target = (
+            await c.query("select id,name from groups where id=$1", [gid])
+          ).rows[0];
+          check(target, "Group missing", 404);
+        } else {
+          const created = await c.query(
+            "insert into groups(name) values($1) on conflict(name) do nothing returning id,name",
+            [groupName],
+          );
+          if (created.rowCount) {
+            target = created.rows[0];
+            await log(c, "Group created", groupName);
+          } else {
+            target = (
+              await c.query("select id,name from groups where name=$1", [
+                groupName,
+              ])
+            ).rows[0];
+          }
+          check(target, "Group missing", 404);
+        }
+        const matched = (
+          await c.query("select id from inventory where " + f.sql, f.values)
+        ).rows.map((r) => r.id as string);
+        check(
+          matched.length > 0,
+          "No verified proxies match the current criteria yet",
+        );
+        const updated = await c.query(
+          "update proxies set gid=$1,updated=now(),revision=revision+1 where id=any($2::uuid[]) and gid is distinct from $1 returning id",
+          [target.id, matched],
+        );
+        await log(
+          c,
+          "Verified proxies saved",
+          target.name +
+            " · " +
+            (updated.rowCount ?? 0) +
+            " moved · " +
+            matched.length +
+            " verified",
+        );
+        return {
+          gid: target.id,
+          name: target.name,
+          moved: updated.rowCount ?? 0,
+          total: matched.length,
+        };
+      });
     }
     case "cancel":
       return tx(async (c) => {
@@ -187,11 +249,11 @@ export async function dispatch(
           403,
         );
       }
-      const f = where(b.filter),
+      const f = where(b.filter, s),
         r = await pool.query(
-          "select name,protocol,host,port,provider,country,code,kind,identity,secret from proxies where " +
+          "select name,protocol,host,port,provider,country,code,kind,identity,secret from proxies where id in (select id from inventory where " +
             f.sql +
-            " order by name,id limit 50001",
+            ") order by name,id limit 50001",
           f.values,
         );
       check(
@@ -238,7 +300,7 @@ export async function dispatch(
     case "profiles":
     case "profile":
     case "select":
-      return rotation(action, b);
+      return rotation(action, b, s);
     default:
       throw new Problem("Unknown action", 404);
   }

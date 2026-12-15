@@ -1,7 +1,8 @@
 import { parse } from "csv-parse/sync";
 import { z } from "zod";
 import { check, Problem, open, seal, fingerprint, log, type DB } from "./db";
-import { proxy, type ProxyInput, id, ids } from "./schema";
+import { proxy, settings, type ProxyInput, type Settings, id, ids } from "./schema";
+import { reliabilities, reliabilitySql } from "./reliability";
 export type Auth = { username: string; password: string };
 export const bracket = (s: string) => (s.includes(":") ? "[" + s + "]" : s);
 export function line(input: string) {
@@ -226,10 +227,13 @@ export const filters = z
     groups: z.array(id),
     protocols: z.array(z.string()),
     enabled: z.boolean(),
+    reliability: z.enum(reliabilities),
+    minUptime: z.coerce.number().min(0).max(100),
+    minChecks: z.coerce.number().int().min(0).max(1000000000),
   })
   .partial();
 export const escapeLike = (value: string) => value.replace(/[!%_]/g, "!$&");
-export function where(input: unknown) {
+export function where(input: unknown, s: Settings = settings.parse({})) {
   const f = filters.parse(input ?? {}),
     values: unknown[] = [],
     parts = ["true"];
@@ -261,6 +265,16 @@ export function where(input: unknown) {
     if (v) add(k + "=any(?)", v);
   if (f.min !== undefined) add("latency>=?", f.min);
   if (f.max !== undefined) add("latency<=?", f.max);
+  if (f.minUptime !== undefined) add("uptime>=?", f.minUptime);
+  if (f.minChecks !== undefined) add("checks>=?", f.minChecks);
+  if (f.reliability) {
+    const p1 = "$" + (values.length + 1),
+      p2 = "$" + (values.length + 2),
+      p3 = "$" + (values.length + 3),
+      p4 = "$" + (values.length + 4);
+    values.push(s.reliableChecks, s.reliableUptime, s.watchUptime, f.reliability);
+    parts.push(reliabilitySql(p1, p2, p3) + "=" + p4);
+  }
   if (f.from) add("created>=?::date", f.from);
   if (f.to) add("created<?::date+interval '1 day'", f.to);
   return { sql: parts.join(" and "), values };

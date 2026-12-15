@@ -5,6 +5,7 @@ import { seal, open, verify, hash } from "../lib/db";
 import { parseRows, identity, renderExport, where } from "../lib/inventory";
 import { allowed, pin, trusted } from "../lib/network";
 import { health } from "../lib/monitor";
+import { classify } from "../lib/reliability";
 import { settings, profile } from "../lib/schema";
 import { choose } from "../lib/rotation";
 process.env.MASTER_KEY = randomBytes(32).toString("hex");
@@ -148,4 +149,42 @@ test("selection strategies, stickiness and empty pools", () => {
       "b",
     );
   assert.throws(() => choose([], p, 0, null));
+});
+test("reliability classification, settings guardrails and parameterized tier filters", () => {
+  const s = settings.parse({});
+  assert.equal(
+    classify({ enabled: true, status: "Healthy", checks: 5, uptime: 100 }, s),
+    "Verified",
+  );
+  assert.equal(
+    classify({ enabled: true, status: "Healthy", checks: 4, uptime: 100 }, s),
+    "Collecting",
+  );
+  assert.equal(
+    classify({ enabled: true, status: "Offline", checks: 2, uptime: 0 }, s),
+    "Unreliable",
+  );
+  assert.equal(
+    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 62.5 }, s),
+    "Unreliable",
+  );
+  assert.equal(
+    classify({ enabled: true, status: "Unstable", checks: 8, uptime: 100 }, s),
+    "Watch",
+  );
+  assert.equal(
+    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 87.5 }, s),
+    "Watch",
+  );
+  assert.equal(
+    classify({ enabled: false, status: "Healthy", checks: 8, uptime: 100 }, s),
+    "Watch",
+  );
+  assert.throws(() =>
+    settings.parse({ reliableUptime: 80, watchUptime: 80 }),
+  );
+  const f = where({ reliability: "Verified", minUptime: 95, minChecks: 5 }, s);
+  assert.ok(f.sql.includes("uptime>=$"));
+  assert.ok(f.sql.includes("checks>=$"));
+  assert.deepEqual(f.values, [95, 5, 5, 95, 70, "Verified"]);
 });
