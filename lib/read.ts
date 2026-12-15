@@ -9,22 +9,26 @@ import {
 import { z } from "zod";
 const rows = async (sql: string, args: unknown[] = []) =>
   (await pool.query(sql, args)).rows;
-export const groups = () =>
+export const groups = (s: Settings = settings.parse({})) =>
   rows(
-    `select g.id,g.name,count(p.id)::int total,count(*) filter(where status='Healthy')::int healthy,count(*) filter(where status='Offline')::int offline,count(*) filter(where status='Unstable')::int unstable,count(*) filter(where status='Unknown')::int unknown,round(avg(latency)) latency from groups g left join proxies p on gid=g.id group by g.id order by g.name`,
+    `select g.id,g.name,count(i.id)::int total,count(*) filter(where i.status='Healthy')::int healthy,count(*) filter(where i.status='Offline')::int offline,count(*) filter(where i.status='Unstable')::int unstable,count(*) filter(where i.status='Unknown')::int unknown,count(*) filter(where i.id is not null and i.enabled and i.status='Healthy' and i.checks>=$1 and i.uptime>=$2)::int verified,round(100.0*sum(i.passed)/nullif(sum(i.checks),0),1) uptime,round(avg(i.latency)) latency from groups g left join inventory i on i.gid=g.id group by g.id order by g.name`,
+    [s.reliableChecks, s.reliableUptime],
   );
-export async function system() {
-  const [state, gs, jobs, alerts, imports] = await Promise.all([
+export async function system(s: Settings = settings.parse({})) {
+  const [state, gs, jobs, active, alerts, imports] = await Promise.all([
     rows(
       "select coalesce(heartbeat>now()-interval '30 seconds',false) online,secret is not null keyed,heartbeat from settings",
     ),
-    groups(),
+    groups(s),
     rows(
       // Match the jobs_display expression index in migration 003.
-      "select id,kind,pid,state,summary,attempt,created,updated from jobs order by (state in ('queued','running')) desc,created desc limit 60",
+      "select j.id,j.kind,j.pid,p.name as proxy_name,j.state,j.summary,j.attempt,j.created,j.updated from jobs j left join proxies p on p.id=j.pid order by (j.state in ('queued','running')) desc,j.created desc limit 60",
     ),
     rows(
-      "select * from events where result!='OK' order by at desc,id desc limit 12",
+      "select count(*)::int n from jobs where state in ('queued','running')",
+    ),
+    rows(
+      "select e.*,p.name as proxy_name from events e left join proxies p on p.id=e.pid where e.result!='OK' order by e.at desc,e.id desc limit 12",
     ),
     rows(
       "select id,kind,pid,state,summary,attempt,created,updated from jobs where kind='Import' order by created desc limit 60",
@@ -34,6 +38,7 @@ export async function system() {
     ...state[0],
     groups: gs,
     jobs,
+    activeJobs: Number(active[0]?.n ?? 0),
     alerts,
     imports,
     urls: list("CHECK_URLS"),
@@ -202,12 +207,13 @@ export async function page(
       return { ...facets[0], tiers };
     };
   } else if (action === "events") {
-    source = "events";
+    source =
+      "(select e.*,p.name as proxy_name from events e left join proxies p on p.id=e.pid) ev";
     order = ["event", "result"].includes(sort) ? sort : "at";
     if (b.q) {
       const q = z.string().max(250).parse(b.q);
       sql =
-        "concat_ws(' ',event,details,pid,result) ilike '%'||$1||'%' escape '!'";
+        "concat_ws(' ',event,details,pid,proxy_name,result) ilike '%'||$1||'%' escape '!'";
       values.push(escapeLike(q));
     }
     if (b.result) {
@@ -223,6 +229,7 @@ export async function page(
     sql = b.direct
       ? "pid is null"
       : "pid is not null and (cardinality($1::uuid[])=0 or pid=any($1))";
+    if (b.changedOnly === true) sql += " and changed";
     values = b.direct ? [] : [p];
     queryValues = values;
     const hours = z.number().int().min(1).max(720).default(24).parse(b.hours);
@@ -266,7 +273,7 @@ export async function page(
 export async function detail(value: unknown, s: Settings = settings.parse({})) {
   const pid = id.parse(value),
     tierExpr = reliabilitySql("$2", "$3", "$4"),
-    [item, stats, latest] = await Promise.all([
+    [item, stats, latest, recent] = await Promise.all([
       rows(`select *,${tierExpr} as reliability from inventory where id=$1`, [
         pid,
         s.reliableChecks,
@@ -278,6 +285,10 @@ export async function detail(value: unknown, s: Settings = settings.parse({})) {
         "select * from tests where pid=$1 order by at desc,id desc limit 1",
         [pid],
       ),
+      rows(
+        "select id,at,ok,latency,error from tests where pid=$1 order by at desc,id desc limit 12",
+        [pid],
+      ),
     ]);
-  return { item: item[0], stats, latest: latest[0] };
+  return { item: item[0], stats, latest: latest[0], recent };
 }

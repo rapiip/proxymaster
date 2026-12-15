@@ -4,6 +4,22 @@ import { parseRows, save } from "./inventory";
 import { probe } from "./network";
 import { record } from "./monitor";
 import { settings } from "./schema";
+let lastPrune = 0;
+export async function pruneRetention(days: number) {
+  if (days <= 0) return;
+  await pool.query(
+    "delete from tests where id in (select id from tests where at<now()-$1*interval '1 day' limit 5000)",
+    [days],
+  );
+  await pool.query(
+    "delete from jobs where id in (select id from jobs where state in ('done','failed','cancelled','skipped') and updated<now()-$1*interval '1 day' limit 5000)",
+    [days],
+  );
+  await pool.query(
+    "delete from events where id in (select id from events where at<now()-$1*interval '1 day' limit 5000)",
+    [days],
+  );
+}
 export async function tick() {
   const row = (
       await pool.query("update settings set heartbeat=now() returning config")
@@ -15,6 +31,10 @@ export async function tick() {
     );
   await pool.query("delete from sessions where expires<now()");
   await pool.query("delete from limits where expires<now()");
+  if (s.retentionDays > 0 && Date.now() - lastPrune > 3600000) {
+    lastPrune = Date.now();
+    await pruneRetention(s.retentionDays);
+  }
   return { s };
 }
 export async function claim() {

@@ -53,6 +53,8 @@ test("salted administrator hashes", async () => {
   const h = await hash("abc");
   assert.ok(await verify("abc", h));
   assert.ok(!(await verify("bad", h)));
+  assert.ok(!(await verify("abc", "malformed")));
+  assert.ok(!(await verify("abc", "salt.short")));
   assert.notEqual(h, await hash("abc"));
 });
 test("export omission, masking, opt-in roundtrip and spreadsheet escaping", () => {
@@ -96,6 +98,8 @@ test("SSRF blocks special addresses, mixed representations and unapproved endpoi
   ])
     assert.equal(allowed(ip), false, ip);
   assert.ok(allowed("10.0.0.2", ["10.0.0.0/24"]));
+  assert.ok(allowed("10.0.0.2", ["not-a-cidr", "10.0.0.0/24"]));
+  assert.ok(!allowed("10.0.0.2", ["bad-cidr"]));
   assert.ok(!allowed("127.0.0.1", ["0.0.0.0/0"]));
   assert.ok(allowed("8.8.8.8"));
   await assert.rejects(pin("localhost"));
@@ -180,6 +184,9 @@ test("reliability classification, settings guardrails and parameterized tier fil
     classify({ enabled: false, status: "Healthy", checks: 8, uptime: 100 }, s),
     "Watch",
   );
+  assert.equal(s.retentionDays, 30);
+  assert.equal(settings.parse({ retentionDays: 0 }).retentionDays, 0);
+  assert.throws(() => settings.parse({ retentionDays: -1 }));
   assert.throws(() =>
     settings.parse({ reliableUptime: 80, watchUptime: 80 }),
   );

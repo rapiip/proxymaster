@@ -1,5 +1,11 @@
 import { Backups } from "./backup";
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Copy,
+  Loader2,
+  RotateCcw,
+} from "lucide-react";
 import {
   api,
   useApp,
@@ -8,13 +14,17 @@ import {
   Empty,
   ErrorBox,
   Fields,
-  Status,
   ProxyPicker,
+  PasswordField,
+  endpointUrl,
+  latencyTone,
   groupOptions,
   human,
+  ms,
   type Data,
   type Field,
 } from "./common";
+
 const initial = {
   name: "",
   gid: "",
@@ -27,16 +37,48 @@ const initial = {
   sticky: false,
   primary: "",
 };
+
+const strategyHelp: Record<string, string> = {
+  "Round robin":
+    "Cycles sequentially through eligible proxies for even distribution.",
+  Random: "Picks uniformly at random from eligible proxies.",
+  "Lowest latency":
+    "Always prefers the eligible proxy with the lowest measured latency.",
+  Failover:
+    "Uses the primary proxy while healthy and falls back automatically when unavailable.",
+  "Weighted random":
+    "Randomly selects proxies proportional to their configured rotation weight.",
+};
+
+type Candidate = {
+  id: string;
+  name: string;
+  weight: number;
+  latency: number | null;
+  host: string;
+  port: number;
+  protocol: string;
+};
+
+type SimResult = {
+  profile: string;
+  choices: Candidate[];
+  backups: Candidate[];
+  eligible: number;
+};
+
 export function Rotation() {
-  const { sys, run, t } = useApp(),
+  const { sys, run, confirmAction, copyText, view, t } = useApp(),
     { data, error } =
       useData<{ id: string; name: string; config: Data }[]>("profiles"),
     [v, set] = useState<Data>(initial),
     [id, edit] = useState(""),
-    [result, show] = useState<Data>();
+    [result, show] = useState<SimResult>(),
+    [busy, setBusy] = useState("");
+
   const fields: Field[] = [
     ["name", "Profile name", "text", true],
-    ["gid", "Group", [["", "All groups"], ...groupOptions(sys.groups)]],
+    ["gid", "Group", [["", t("All groups")], ...groupOptions(sys.groups)]],
     [
       "strategy",
       "Strategy",
@@ -48,31 +90,54 @@ export function Rotation() {
         "Weighted random",
       ],
     ],
-    ["max", "Maximum current failures", "number"],
-    ["cooldown", "Cooldown after failure (seconds)", "number"],
-    ["retries", "Alternative selections (retries)", "number"],
+    ["max", "Maximum current failures", "number", false, { min: 0, max: 100 }],
+    [
+      "cooldown",
+      "Cooldown after failure (seconds)",
+      "number",
+      false,
+      { min: 0, max: 86400 },
+    ],
+    [
+      "retries",
+      "Alternative selections (retries)",
+      "number",
+      false,
+      { min: 0, max: 20 },
+    ],
     ["reliable", "Verified stable only (high uptime)", "checkbox"],
     ["unstable", "Also allow unstable proxies", "checkbox"],
     ["sticky", "Keep selection while eligible", "checkbox"],
   ];
+
   const updateProfile = (next: Data) => {
     if (next.reliable && !v.reliable) next.unstable = false;
     else if (next.unstable && !v.unstable) next.reliable = false;
     set(next);
   };
+
+  const groupNameMap = useMemo(
+    () => new Map(sys.groups.map((g) => [g.id, g.name])),
+    [sys.groups],
+  );
+
   return (
     <div className="stack">
       <Panel title={id ? "Edit rotation" : "New rotation"}>
         <p>
-          Only enabled, healthy proxies qualify by default. Enable Verified
-          stable only to restrict selection to proxies meeting your Settings
-          reliability thresholds (≥{sys.settings.reliableUptime}% uptime, ≥
-          {sys.settings.reliableChecks} checks).
+          {t(
+            "Only enabled, healthy proxies qualify by default. Enable Verified stable only to restrict selection to proxies meeting your Settings reliability thresholds (≥{u}% uptime, ≥{c} checks).",
+            {
+              u: sys.settings.reliableUptime,
+              c: sys.settings.reliableChecks,
+            },
+          )}
         </p>
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            void run(async () => {
+            setBusy("save");
+            await run(async () => {
               await api("profile", {
                 ...v,
                 id: id || undefined,
@@ -82,104 +147,309 @@ export function Rotation() {
               edit("");
               set(initial);
               show(undefined);
-            }, "Profile saved");
+            }, t("Profile saved"));
+            setBusy("");
           }}
         >
           <Fields fields={fields} value={v} set={updateProfile} />
+          {strategyHelp[String(v.strategy)] && (
+            <p className="field-hint">
+              {t(strategyHelp[String(v.strategy)])}
+            </p>
+          )}
           {v.strategy === "Failover" && (
-            <ProxyPicker
-              value={String(v.primary || "")}
-              set={(primary) => set({ ...v, primary })}
-              blank="Oldest eligible first"
-            />
+            <div className="fields">
+              <ProxyPicker
+                value={String(v.primary || "")}
+                set={(primary) => set({ ...v, primary })}
+                blank="Oldest eligible first"
+              />
+            </div>
           )}
-          <button className="primary">Save rotation</button>
-          {id && (
-            <button
-              type="button"
-              onClick={() => {
-                edit("");
-                set(initial);
-              }}
-            >
-              Cancel
+          <div className="row action-gap">
+            <button className="primary" disabled={busy === "save"}>
+              {busy === "save" && (
+                <Loader2 size={15} className="spin" aria-hidden="true" />
+              )}
+              {t("Save rotation")}
             </button>
-          )}
+            {id && (
+              <button
+                type="button"
+                onClick={() => {
+                  edit("");
+                  set(initial);
+                }}
+              >
+                {t("Cancel")}
+              </button>
+            )}
+          </div>
         </form>
       </Panel>
+
       <Panel title="Selection simulator">
         <ErrorBox error={error} />
-        {data?.map((p) => (
-          <article key={p.id}>
-            <div>
-              <b>{p.name}</b>
-              <small>
-                {String(p.config.strategy)}
-                {p.config.reliable ? " · " + t("Verified only") : ""}
-              </small>
-            </div>
-            <div className="row">
-              {["Preview five", "Select next", "Release and select"].map(
-                (label, i) => (
-                  <button
-                    key={label}
-                    onClick={() =>
-                      run(async () =>
-                        show({
-                          profile: p.name,
-                          ...(await api("select", {
+        {data?.map((p) => {
+          const cfg = p.config;
+          const gLabel = cfg.gid
+            ? groupNameMap.get(String(cfg.gid)) || t("Group")
+            : t("All groups");
+          return (
+            <article key={p.id} className="profile-row">
+              <div>
+                <b>{p.name}</b>
+                <div className="row profile-chips">
+                  <span className="pill-meta">
+                    {t(String(cfg.strategy || "Round robin"))}
+                  </span>
+                  <span className="pill-meta">{gLabel}</span>
+                  {Boolean(cfg.reliable) && (
+                    <span className="badge Verified">{t("Verified only")}</span>
+                  )}
+                  {Boolean(cfg.unstable) && !cfg.reliable && (
+                    <span className="badge Watch">
+                      {t("Includes unstable")}
+                    </span>
+                  )}
+                  {Boolean(cfg.sticky) && (
+                    <span className="pill-meta">{t("Sticky")}</span>
+                  )}
+                  {Number(cfg.max ?? 0) > 0 && (
+                    <span className="pill-meta">
+                      {t("Max fail {n}", { n: Number(cfg.max) })}
+                    </span>
+                  )}
+                  {Number(cfg.cooldown ?? 0) > 0 && (
+                    <span className="pill-meta">
+                      {t("Cooldown {n}s", { n: Number(cfg.cooldown) })}
+                    </span>
+                  )}
+                  {Number(cfg.retries ?? 0) > 0 && (
+                    <span className="pill-meta">
+                      {t("Retries {n}", { n: Number(cfg.retries) })}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="row">
+                {(
+                  ["Preview five", "Select next", "Release and select"] as const
+                ).map((label, i) => {
+                  const key = `${p.id}:${i}`;
+                  return (
+                    <button
+                      type="button"
+                      key={label}
+                      disabled={busy === key}
+                      onClick={async () => {
+                        setBusy(key);
+                        await run(async () => {
+                          const res = await api<{
+                            choices: Candidate[];
+                            backups: Candidate[];
+                            eligible: number;
+                          }>("select", {
                             id: p.id,
                             preview: i === 0,
                             release: i === 2,
-                          })),
-                        }),
-                      )
-                    }
-                  >
-                    {label}
-                  </button>
-                ),
-              )}
-              <button
-                onClick={() => {
-                  edit(p.id);
-                  set({ ...initial, ...p.config });
-                  window.scrollTo(0, 0);
-                }}
-              >
-                Edit
-              </button>
-              <button
-                className="danger"
-                onClick={() =>
-                  confirm("Remove profile?") &&
-                  run(() => api("profile", { id: p.id, remove: true }))
-                }
-              >
-                Delete
-              </button>
-            </div>
-          </article>
-        ))}
+                          });
+                          show({ profile: p.name, ...res });
+                        });
+                        setBusy("");
+                      }}
+                    >
+                      {busy === key && (
+                        <Loader2
+                          size={14}
+                          className="spin"
+                          aria-hidden="true"
+                        />
+                      )}
+                      {t(label)}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => {
+                    edit(p.id);
+                    set({ ...initial, ...p.config });
+                    window.scrollTo({ top: 0, behavior: "smooth" });
+                  }}
+                >
+                  {t("Edit")}
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  onClick={async () => {
+                    const ok = await confirmAction({
+                      title: t("Remove profile"),
+                      body: t("Remove rotation profile {name}?", {
+                        name: p.name,
+                      }),
+                      confirmLabel: t("Delete"),
+                      danger: true,
+                    });
+                    if (!ok) return;
+                    await run(() =>
+                      api("profile", { id: p.id, remove: true }),
+                    );
+                  }}
+                >
+                  {t("Delete")}
+                </button>
+              </div>
+            </article>
+          );
+        })}
         {data && !data.length && (
           <Empty>
-            Save a rotation profile to preview which proxies it selects.
+            {t("Save a rotation profile to preview which proxies it selects.")}
           </Empty>
         )}
-        {result && <pre>{JSON.stringify(result, null, 2)}</pre>}
+
+        {result && (
+          <div className="sim-result">
+            <div className="sim-head">
+              <div>
+                <b>
+                  {t("Simulation result")} — {result.profile}
+                </b>
+              </div>
+              <span className="badge Verified">
+                {t("{n} eligible", { n: result.eligible })}
+              </span>
+            </div>
+
+            <div className="sim-section">
+              <small>{t("Selected proxies")}</small>
+              <div className="sim-list">
+                {result.choices.map((c, idx) => (
+                  <div key={`${c.id}-${idx}`} className="sim-item">
+                    <span className="sim-rank mono">#{idx + 1}</span>
+                    <div className="sim-info">
+                      <button
+                        type="button"
+                        className="link"
+                        onClick={() => view(c.id)}
+                      >
+                        {c.name}
+                      </button>
+                      <small className="mono">{endpointUrl(c)}</small>
+                    </div>
+                    <div className="row">
+                      <span
+                        className={
+                          "mono " + latencyTone(c.latency, sys.settings.slow)
+                        }
+                      >
+                        {ms(c.latency)}
+                      </span>
+                      <span className="pill-meta">
+                        {t("Weight {n}", { n: c.weight })}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`${t("Copy endpoint")} ${c.name}`}
+                        title={t("Copy endpoint")}
+                        onClick={() => void copyText(endpointUrl(c))}
+                      >
+                        <Copy size={14} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {result.backups.length > 0 && (
+              <div className="sim-section">
+                <small>{t("Fallback candidates")}</small>
+                <div className="sim-list">
+                  {result.backups.map((c, idx) => (
+                    <div key={`${c.id}-b-${idx}`} className="sim-item">
+                      <span className="sim-rank mono">B{idx + 1}</span>
+                      <div className="sim-info">
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => view(c.id)}
+                        >
+                          {c.name}
+                        </button>
+                        <small className="mono">{endpointUrl(c)}</small>
+                      </div>
+                      <div className="row">
+                        <span
+                          className={
+                            "mono " +
+                            latencyTone(c.latency, sys.settings.slow)
+                          }
+                        >
+                          {ms(c.latency)}
+                        </span>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          aria-label={`${t("Copy endpoint")} ${c.name}`}
+                          title={t("Copy endpoint")}
+                          onClick={() => void copyText(endpointUrl(c))}
+                        >
+                          <Copy size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <details>
+              <summary>{t("Raw JSON")}</summary>
+              <pre>{JSON.stringify(result, null, 2)}</pre>
+            </details>
+          </div>
+        )}
       </Panel>
     </div>
   );
 }
+
 export function SettingsView() {
   const { sys, run, t } = useApp(),
     [v, set] = useState<Data>({ ...sys.settings }),
     [key, secret] = useState(""),
-    [clear, remove] = useState(false);
+    [clear, remove] = useState(false),
+    [saving, setSaving] = useState(false);
+
+  const timezones = useMemo(() => {
+    try {
+      if (typeof Intl.supportedValuesOf === "function") {
+        return Intl.supportedValuesOf("timeZone");
+      }
+    } catch {
+      // ignore unsupported environments
+    }
+    return ["UTC"];
+  }, []);
+
+  const invalidReliability =
+    Number(v.watchUptime) >= Number(v.reliableUptime);
+
+  const isDirty = useMemo(() => {
+    if (key || clear) return true;
+    return Object.entries(sys.settings).some(
+      ([k, orig]) => String(v[k] ?? "") !== String(orig ?? ""),
+    );
+  }, [v, sys.settings, key, clear]);
+
   const parts: Record<string, Field[]> = {
     general: [
       ["app", "Application name"],
-      ["timezone", "IANA timezone"],
+      ["timezone", "IANA timezone", "text", false, { list: "iana-timezones" }],
       ["theme", "Default theme", ["dark", "light"]],
       [
         "language",
@@ -191,103 +461,229 @@ export function SettingsView() {
       ],
     ],
     network: [
-      ["url", "Trusted check URL", sys.urls],
-      ["connect", "Connection timeout (seconds)", "number"],
-      ["timeout", "Request timeout (seconds)", "number"],
-      ["retries", "Retries per check", "number"],
-      ["concurrency", "Concurrent jobs", "number"],
+      [
+        "url",
+        "Trusted check URL",
+        sys.urls,
+        false,
+        { translateOptions: false },
+      ],
+      [
+        "connect",
+        "Connection timeout (seconds)",
+        "number",
+        false,
+        { min: 1, max: 30 },
+      ],
+      [
+        "timeout",
+        "Request timeout (seconds)",
+        "number",
+        false,
+        { min: 1, max: 90 },
+      ],
+      ["retries", "Retries per check", "number", false, { min: 0, max: 4 }],
+      ["concurrency", "Concurrent jobs", "number", false, { min: 1, max: 32 }],
     ],
     monitoring: [
       ["monitor", "Enable scheduled checks", "checkbox"],
       ["recover", "Recover offline proxies on success", "checkbox"],
-      ["minutes", "Interval (minutes, 1–43200)", "number"],
-      ["threshold", "Failures before offline", "number"],
-      ["slow", "Slow connection threshold (ms)", "number"],
+      [
+        "minutes",
+        "Interval (minutes, 1–43200)",
+        "number",
+        false,
+        { min: 1, max: 43200 },
+      ],
+      [
+        "threshold",
+        "Failures before offline",
+        "number",
+        false,
+        { min: 1, max: 20 },
+      ],
+      [
+        "slow",
+        "Slow connection threshold (ms)",
+        "number",
+        false,
+        { min: 1, max: 60000 },
+      ],
+      [
+        "retentionDays",
+        "History retention (days, 0 = keep forever)",
+        "number",
+        false,
+        { min: 0, max: 3650 },
+      ],
     ],
     reliability: [
-      ["reliableUptime", "Verified minimum uptime (%)", "number"],
-      ["reliableChecks", "Minimum checks before classifying", "number"],
-      ["watchUptime", "Watch minimum uptime (%)", "number"],
+      [
+        "reliableUptime",
+        "Verified minimum uptime (%)",
+        "number",
+        false,
+        { min: 50, max: 100 },
+      ],
+      [
+        "reliableChecks",
+        "Minimum checks before classifying",
+        "number",
+        false,
+        { min: 1, max: 1000 },
+      ],
+      [
+        "watchUptime",
+        "Watch minimum uptime (%)",
+        "number",
+        false,
+        { min: 1, max: 99 },
+      ],
     ],
-    security: [["hours", "New session lifetime (hours)", "number"]],
+    security: [
+      [
+        "hours",
+        "New session lifetime (hours)",
+        "number",
+        false,
+        { min: 1, max: 168 },
+      ],
+    ],
     intelligence: [
       ["provider", "Provider adapter", ["off", "ipwho", "ipinfo"]],
-      ["geo", "Allowed provider base URL", sys.geoUrls],
+      [
+        "geo",
+        "Allowed provider base URL",
+        sys.geoUrls,
+        false,
+        { translateOptions: false },
+      ],
     ],
   };
+
   return (
-    <form
-      className="stack settings"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void run(async () => {
-          await api("settings", { settings: v, key, clear });
-          secret("");
-          remove(false);
-          localStorage.removeItem("theme");
-          location.reload();
-        });
-      }}
-    >
-      {Object.entries(parts).map(([title, fields]) => (
-        <Panel title={human(title)} key={title}>
-          <Fields fields={fields} value={v} set={set} />
-          {title === "security" && (
-            <p>
-              AES-256-GCM · External MASTER_KEY · {sys.loginLimit} login
-              attempts per minute. Manage the key and login limit in the server
-              environment.
-            </p>
-          )}
-          {title === "reliability" && (
-            <p>
-              Verified requires enabled + Healthy status, uptime at or above the
-              Verified minimum, and at least the minimum check count. Proxies
-              below the Watch minimum or Offline are marked Unreliable.
-            </p>
-          )}
-          {title === "monitoring" && (
-            <div className="row">
-              {[1, 5, 15, 30, 60].map((n) => (
-                <button
-                  type="button"
-                  aria-pressed={Number(v.minutes) === n}
-                  key={n}
-                  onClick={() => set({ ...v, minutes: n })}
-                >
-                  {n} min
-                </button>
-              ))}
+    <div className="stack">
+      <datalist id="iana-timezones">
+        {timezones.map((tz) => (
+          <option key={tz} value={tz} />
+        ))}
+      </datalist>
+
+      <form
+        className="stack settings"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (invalidReliability) return;
+          setSaving(true);
+          const ok = await run(async () => {
+            await api("settings", { settings: v, key, clear });
+            secret("");
+            remove(false);
+            localStorage.removeItem("theme");
+            location.reload();
+          });
+          if (!ok) setSaving(false);
+        }}
+      >
+        {Object.entries(parts).map(([title, fields]) => (
+          <Panel title={human(title)} key={title}>
+            <Fields fields={fields} value={v} set={set} />
+            {title === "security" && (
+              <p>
+                {t(
+                  "AES-256-GCM · External MASTER_KEY · {n} login attempts per minute. Manage the key and login limit in the server environment.",
+                  { n: sys.loginLimit },
+                )}
+              </p>
+            )}
+            {title === "reliability" && (
+              <>
+                {invalidReliability && (
+                  <div className="callout callout-danger">
+                    <AlertTriangle size={17} aria-hidden="true" />
+                    <span>
+                      {t(
+                        "Watch minimum uptime must be lower than Verified minimum uptime.",
+                      )}
+                    </span>
+                  </div>
+                )}
+                <p>
+                  {t(
+                    "Verified requires enabled + Healthy status, uptime at or above the Verified minimum, and at least the minimum check count. Proxies below the Watch minimum or Offline are marked Unreliable.",
+                  )}
+                </p>
+              </>
+            )}
+            {title === "monitoring" && (
+              <div className="row">
+                {[1, 5, 15, 30, 60].map((n) => (
+                  <button
+                    type="button"
+                    aria-pressed={Number(v.minutes) === n}
+                    key={n}
+                    onClick={() => set({ ...v, minutes: n })}
+                  >
+                    {t("{n} min", { n })}
+                  </button>
+                ))}
+              </div>
+            )}
+            {title === "intelligence" && (
+              <div className="intel-key-block">
+                <PasswordField
+                  label={t(
+                    "Provider API key ({state}, changing URL clears it)",
+                    { state: t(sys.keyed ? "stored" : "unset") },
+                  )}
+                  value={key}
+                  onChange={secret}
+                  autoComplete="new-password"
+                />
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={clear}
+                    onChange={(e) => remove(e.target.checked)}
+                  />
+                  {t("Clear saved key")}
+                </label>
+              </div>
+            )}
+          </Panel>
+        ))}
+
+        <div className="save-bar">
+          {isDirty && (
+            <div className="row save-bar-status">
+              <span className="badge Notice">
+                <i aria-hidden="true" />
+                {t("Unsaved changes")}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  set({ ...sys.settings });
+                  secret("");
+                  remove(false);
+                }}
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+                {t("Reset")}
+              </button>
             </div>
           )}
-          {title === "intelligence" && (
-            <>
-              <label>
-                Provider API key ({sys.keyed ? "stored" : "unset"}, changing URL
-                clears it)
-                <input
-                  type="password"
-                  autoComplete="new-password"
-                  value={key}
-                  onChange={(e) => secret(e.target.value)}
-                />
-              </label>
-              <label className="check">
-                <input
-                  type="checkbox"
-                  checked={clear}
-                  onChange={(e) => remove(e.target.checked)}
-                />
-                Clear saved key
-              </label>
-            </>
-          )}
-        </Panel>
-      ))}
+          <button
+            className="primary"
+            disabled={saving || invalidReliability}
+          >
+            {saving && <Loader2 size={15} className="spin" aria-hidden="true" />}
+            {t("Save settings")}
+          </button>
+        </div>
+      </form>
+
       <Backups />
-      <div className="save-bar">
-        <button className="primary">{t("Save settings")}</button>
-      </div>
-    </form>
+    </div>
   );
 }

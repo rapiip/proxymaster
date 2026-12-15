@@ -61,7 +61,7 @@ export async function dispatch(
     case "restore":
       return configuration(action, b, user.hash);
     case "system":
-      return { ...(await system()), user: user.name, settings: s };
+      return { ...(await system(s)), user: user.name, settings: s };
     case "overview":
       return overview(s);
     case "inventory":
@@ -86,12 +86,17 @@ export async function dispatch(
           patch = bulk.parse(b.patch || {}),
           keys = Object.keys(patch);
         check(remove || keys.length, "Choose fields to change");
+        const probeImpact = keys.some((k) =>
+          ["enabled", "monitor", "minutes"].includes(k),
+        );
         const result = remove
           ? await c.query("delete from proxies where id=any($1) returning id", [
               selected,
             ])
           : await c.query(
-              "update proxies set updated=now(),revision=revision+1,due=now()," +
+              "update proxies set updated=now()" +
+                (probeImpact ? ",revision=revision+1,due=now()" : "") +
+                "," +
                 keys.map((k, i) => k + "=$" + (i + 2)).join(",") +
                 " where id=any($1) returning id",
               [selected, ...Object.values(patch)],
@@ -186,7 +191,7 @@ export async function dispatch(
           "No verified proxies match the current criteria yet",
         );
         const updated = await c.query(
-          "update proxies set gid=$1,updated=now(),revision=revision+1 where id=any($2::uuid[]) and gid is distinct from $1 returning id",
+          "update proxies set gid=$1,updated=now() where id=any($2::uuid[]) and gid is distinct from $1 returning id",
           [target.id, matched],
         );
         await log(
@@ -205,6 +210,53 @@ export async function dispatch(
           moved: updated.rowCount ?? 0,
           total: matched.length,
         };
+      });
+    }
+    case "cleanup": {
+      const mode = z
+        .enum(["disable_unreliable", "delete_offline"])
+        .parse(b.mode);
+      const rawFilter =
+        b.filter && typeof b.filter === "object"
+          ? { ...(b.filter as Record<string, unknown>) }
+          : {};
+      delete rawFilter.reliability;
+      delete rawFilter.status;
+      delete rawFilter.enabled;
+      const f =
+        mode === "disable_unreliable"
+          ? where(
+              { ...rawFilter, reliability: "Unreliable", enabled: true },
+              s,
+            )
+          : where({ ...rawFilter, status: "Offline" }, s);
+      return tx(async (c) => {
+        const matched = (
+          await c.query("select id from inventory where " + f.sql, f.values)
+        ).rows.map((r) => r.id as string);
+        if (!matched.length) return { affected: 0 };
+        const res =
+          mode === "disable_unreliable"
+            ? await c.query(
+                "update proxies set enabled=false,updated=now(),revision=revision+1 where id=any($1::uuid[]) and enabled returning id",
+                [matched],
+              )
+            : await c.query(
+                "delete from proxies where id=any($1::uuid[]) returning id",
+                [matched],
+              );
+        const affected = res.rowCount ?? 0;
+        if (affected > 0)
+          await log(
+            c,
+            mode === "disable_unreliable"
+              ? "Unreliable proxies disabled"
+              : "Offline proxies deleted",
+            affected + " proxies",
+            null,
+            mode === "delete_offline" ? "Notice" : "OK",
+          );
+        return { affected };
       });
     }
     case "cancel":
@@ -237,6 +289,7 @@ export async function dispatch(
         s,
         providerKey(),
         AbortSignal.timeout(20000),
+        true,
       );
     case "export": {
       const options = exportOptions.parse(b);

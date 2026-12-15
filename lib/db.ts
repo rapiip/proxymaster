@@ -80,10 +80,11 @@ export async function hash(
   return salt + "." + b.toString("hex");
 }
 export async function verify(password: string, h: string) {
-  return timingSafeEqual(
-    Buffer.from(await hash(password, h.split(".")[0])),
-    Buffer.from(h),
-  );
+  const parts = h.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
+  const a = Buffer.from(await hash(password, parts[0])),
+    b = Buffer.from(h);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 export async function log(
   c: DB,

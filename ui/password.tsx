@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { api, ErrorBox, message, useApp } from "./common";
+import { Loader2 } from "lucide-react";
+import { api, ErrorBox, PasswordField, message, useApp } from "./common";
 
 export function PasswordForm() {
   const { t, sys } = useApp();
@@ -33,41 +34,33 @@ export function PasswordForm() {
         )}
       </p>
       <input hidden readOnly value={sys.user} autoComplete="username" />
-      <label>
-        {t("Current password")}
-        <input
-          name="password"
-          type="password"
-          required
-          maxLength={256}
-          autoComplete="current-password"
-        />
-      </label>
-      <label>
-        {t("New password")}
-        <input
-          name="next"
-          type="password"
-          required
-          minLength={12}
-          maxLength={256}
-          autoComplete="new-password"
-        />
-      </label>
-      <label>
-        {t("Repeat new password")}
-        <input
-          name="repeat"
-          type="password"
-          required
-          minLength={12}
-          maxLength={256}
-          autoComplete="new-password"
-        />
-      </label>
+      <PasswordField
+        label={t("Current password")}
+        name="password"
+        required
+        maxLength={256}
+        autoComplete="current-password"
+      />
+      <PasswordField
+        label={t("New password")}
+        name="next"
+        required
+        minLength={12}
+        maxLength={256}
+        autoComplete="new-password"
+      />
+      <PasswordField
+        label={t("Repeat new password")}
+        name="repeat"
+        required
+        minLength={12}
+        maxLength={256}
+        autoComplete="new-password"
+      />
       <ErrorBox error={error} />
       <footer>
         <button className="primary" disabled={busy}>
+          {busy && <Loader2 size={15} className="spin" aria-hidden="true" />}
           {t("Save password")}
         </button>
       </footer>

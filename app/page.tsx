@@ -27,6 +27,11 @@ import {
   ShieldCheck,
   X,
   Network,
+  KeyRound,
+  Loader2,
+  CheckCircle2,
+  AlertCircle,
+  Info,
 } from "lucide-react";
 import {
   PageHeading,
@@ -36,18 +41,28 @@ import {
   Brand,
   ErrorBox,
   Modal,
+  ConfirmModal,
   Status,
+  Skeleton,
   go,
   paths,
   labels,
   message,
   type System,
   type Item,
+  type ToastTone,
+  type ConfirmOptions,
 } from "../ui/common";
 import { RouteMap } from "../ui/route-map";
 import { Overview } from "../ui/dashboard";
 import { PasswordForm } from "../ui/password";
-const loading = () => <p role="status">Loading…</p>;
+
+const loading = () => (
+  <section className="route-loading" role="status" aria-label="Loading">
+    <Skeleton rows={5} height={24} />
+  </section>
+);
+
 const Inventory = dynamic(
   () => import("../ui/inventory").then((m) => m.Inventory),
   { loading },
@@ -88,6 +103,7 @@ const SettingsView = dynamic(
   () => import("../ui/settings").then((m) => m.SettingsView),
   { loading },
 );
+
 const icons = [
   LayoutDashboard,
   Server,
@@ -101,6 +117,7 @@ const icons = [
   History,
   Settings,
 ];
+
 const descriptions = [
   "Health, performance and activity across your proxy fleet.",
   "Manage endpoints, credentials and monitoring.",
@@ -114,7 +131,17 @@ const descriptions = [
   "Review changes, checks and security events.",
   "Configure this installation and its monitoring worker.",
 ];
-function Login({ done, error }: { done: () => void; error: string }) {
+
+function Login({
+  done,
+  error,
+  lang,
+}: {
+  done: () => void;
+  error: string;
+  lang: string;
+}) {
+  const t = (s: string) => translate(lang, s);
   const {
       register,
       handleSubmit,
@@ -122,6 +149,7 @@ function Login({ done, error }: { done: () => void; error: string }) {
     } = useForm<{ name: string; password: string }>(),
     [err, set] = useState(""),
     [visible, reveal] = useState(false);
+
   return (
     <main className="login">
       <div className="loginbox">
@@ -129,14 +157,16 @@ function Login({ done, error }: { done: () => void; error: string }) {
           <Brand />
           <RouteMap />
           <small>
-            <ShieldCheck size={17} /> Self-hosted workspace
+            <ShieldCheck size={17} aria-hidden="true" />{" "}
+            {t("Self-hosted workspace")}
           </small>
         </div>
         <div className="login-form">
-          <h1>Sign in</h1>
-          <p>Access your private proxy workspace.</p>
+          <h1>{t("Sign in")}</h1>
+          <p>{t("Access your private proxy workspace.")}</p>
           <form
             onSubmit={handleSubmit(async (v) => {
+              set("");
               try {
                 await api("login", v);
                 done();
@@ -146,10 +176,10 @@ function Login({ done, error }: { done: () => void; error: string }) {
             })}
           >
             <label>
-              Username
+              {t("Username")}
               <input autoComplete="username" required {...register("name")} />
             </label>
-            <label htmlFor="login-password">Password</label>
+            <label htmlFor="login-password">{t("Password")}</label>
             <span className="password-field">
               <input
                 id="login-password"
@@ -160,15 +190,22 @@ function Login({ done, error }: { done: () => void; error: string }) {
               />{" "}
               <button
                 type="button"
-                aria-label={visible ? "Hide password" : "Show password"}
+                aria-label={t(visible ? "Hide password" : "Show password")}
                 onClick={() => reveal(!visible)}
               >
-                {visible ? <EyeOff size={18} /> : <Eye size={18} />}
+                {visible ? (
+                  <EyeOff size={18} aria-hidden="true" />
+                ) : (
+                  <Eye size={18} aria-hidden="true" />
+                )}
               </button>
             </span>
             <ErrorBox error={err || error} />
             <button className="primary" disabled={isSubmitting}>
-              {isSubmitting ? "Signing in…" : "Sign in"}
+              {isSubmitting && (
+                <Loader2 size={16} className="spin" aria-hidden="true" />
+              )}
+              {t(isSubmitting ? "Signing in…" : "Sign in")}
             </button>
           </form>
         </div>
@@ -176,6 +213,9 @@ function Login({ done, error }: { done: () => void; error: string }) {
     </main>
   );
 }
+
+type ConfirmState = ConfirmOptions & { resolve: (ok: boolean) => void };
+
 export default function Home() {
   const [sys, set] = useState<System | null>(),
     [err, fail] = useState(""),
@@ -184,18 +224,45 @@ export default function Home() {
     [mobile, drawer] = useState(false),
     [menu, popup] = useState(""),
     [theme, change] = useState(""),
-    [toast, tell] = useState(""),
+    [cachedLang, setCachedLang] = useState("en"),
+    [toast, setToast] = useState<{ text: string; tone: ToastTone } | null>(
+      null,
+    ),
+    [confirmState, setConfirmState] = useState<ConfirmState | null>(null),
     [selected, select] = useState<string[]>([]),
     [search, setSearch] = useState(""),
     [editor, editState] = useState<{ p?: Item; copy?: boolean }>(),
     [detail, view] = useState(""),
     menuButton = useRef<HTMLButtonElement>(null),
     sidebar = useRef<HTMLElement>(null),
-    input = useRef<HTMLInputElement>(null);
+    input = useRef<HTMLInputElement>(null),
+    navTriggeredClose = useRef(false),
+    inventoryPresetRef = useRef<Record<string, string> | null>(null);
+
   const refresh = useCallback(() => bump((v) => v + 1), []);
+
+  const notify = useCallback((text: string, tone: ToastTone = "info") => {
+    setToast(text ? { text, tone } : null);
+  }, []);
+
+  const confirmAction = useCallback(
+    (opts: ConfirmOptions) =>
+      new Promise<boolean>((resolve) => {
+        setConfirmState({ ...opts, resolve });
+      }),
+    [],
+  );
+
+  const resolveConfirm = (ok: boolean) => {
+    const current = confirmState;
+    setConfirmState(null);
+    current?.resolve(ok);
+  };
+
   useEffect(() => {
     const nav = () => {
         show(Math.max(0, paths.indexOf(location.hash.slice(1))));
+        navTriggeredClose.current = true;
         drawer(false);
         popup("");
         view("");
@@ -203,11 +270,12 @@ export default function Home() {
         window.scrollTo(0, 0);
       },
       keys = (e: KeyboardEvent) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "k") {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
           e.preventDefault();
           input.current?.focus();
         }
         if (e.key === "Escape") {
+          navTriggeredClose.current = false;
           drawer(false);
           popup("");
         }
@@ -215,7 +283,8 @@ export default function Home() {
       out = () => {
         set(null);
         fail("");
-        tell("");
+        setToast(null);
+        setConfirmState(null);
         drawer(false);
         select([]);
         setSearch("");
@@ -225,6 +294,9 @@ export default function Home() {
       };
     nav();
     change(localStorage.theme || "");
+    if (localStorage.lang === "id" || localStorage.lang === "en") {
+      setCachedLang(localStorage.lang);
+    }
     window.addEventListener("hashchange", nav);
     window.addEventListener("keydown", keys);
     window.addEventListener("signedout", out);
@@ -234,8 +306,10 @@ export default function Home() {
       window.removeEventListener("signedout", out);
     };
   }, []);
+
   useEffect(() => {
     if (!mobile) return;
+    navTriggeredClose.current = false;
     const button = menuButton.current;
     const desktop = matchMedia("(min-width: 981px)");
     const close = () => drawer(false);
@@ -245,9 +319,12 @@ export default function Home() {
       ?.focus();
     return () => {
       desktop.removeEventListener("change", close);
-      button?.focus({ preventScroll: true });
+      if (!navTriggeredClose.current) {
+        button?.focus({ preventScroll: true });
+      }
     };
   }, [mobile]);
+
   const signedOut = sys === null;
   useEffect(() => {
     if (signedOut) return;
@@ -270,35 +347,66 @@ export default function Home() {
       stop();
     };
   }, [version, signedOut]);
+
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => tell(""), 6500);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setToast(null), 6500);
+    return () => clearTimeout(timer);
   }, [toast]);
+
   const mode = theme || sys?.settings.theme || "dark";
+  const activeLang = sys?.settings.language || cachedLang;
+
   useEffect(() => {
     document.documentElement.dataset.theme = mode;
-    document.documentElement.lang = sys?.settings.language || "en";
+    document.documentElement.lang = activeLang;
+    if (sys?.settings.language) {
+      localStorage.lang = sys.settings.language;
+      setCachedLang(sys.settings.language);
+    }
     document.title = sys?.settings.app || "My Proxy Manager";
-  }, [mode, sys]);
+  }, [mode, activeLang, sys]);
+
+  const t = useCallback(
+    (x: string, vars?: Record<string, string | number>) =>
+      translate(activeLang, x, vars),
+    [activeLang],
+  );
+
   if (sys === undefined)
     return (
       <main className="login">
-        <div>
+        <div className="boot-card">
           <Brand />
-          <ErrorBox error={err} />
-          {err && <button onClick={refresh}>Retry</button>}
+          {!err ? (
+            <div className="boot-status" role="status">
+              <Loader2 size={18} className="spin" aria-hidden="true" />
+              <span>{t("Loading workspace…")}</span>
+            </div>
+          ) : (
+            <>
+              <ErrorBox error={err} />
+              <button type="button" className="primary" onClick={refresh}>
+                {t("Retry")}
+              </button>
+            </>
+          )}
         </div>
       </main>
     );
-  if (!sys) return <Login done={() => set(undefined)} error={err} />;
+
+  if (!sys)
+    return (
+      <Login done={() => set(undefined)} error={err} lang={activeLang} />
+    );
+
   const lang = sys.settings.language,
-    t = (x: string) => translate(lang, x),
     titles = lang === "id" ? navigation : labels;
   const heading = {
     title: titles[screen],
     description: (lang === "id" ? descriptionsID : descriptions)[screen],
   };
+
   const date = (v: unknown) =>
     v
       ? new Date(String(v)).toLocaleString(sys.settings.language, {
@@ -307,22 +415,66 @@ export default function Home() {
           timeStyle: "short",
         })
       : "—";
+
+  const relativeDate = (v: unknown) => {
+    if (!v) return "—";
+    const d = new Date(String(v));
+    const diffSec = Math.floor((Date.now() - d.getTime()) / 1000);
+    if (Number.isNaN(diffSec)) return "—";
+    if (diffSec < 60 && diffSec >= -30) return t("Just now");
+    const mins = Math.floor(diffSec / 60);
+    if (mins >= 1 && mins < 60) return t("{n}m ago", { n: mins });
+    const hours = Math.floor(mins / 60);
+    if (hours >= 1 && hours < 24) return t("{n}h ago", { n: hours });
+    const days = Math.floor(hours / 24);
+    if (days >= 1 && days < 7) return t("{n}d ago", { n: days });
+    return d.toLocaleDateString(sys.settings.language, {
+      timeZone: sys.settings.timezone,
+      month: "short",
+      day: "numeric",
+    });
+  };
+
   const run = async (fn: () => Promise<unknown>, msg?: string) => {
     try {
       await fn();
       refresh();
-      if (msg) tell(msg);
+      if (msg) notify(msg, "success");
+      return true;
     } catch (e) {
-      tell(message(e));
-      if (document.querySelector("dialog[open]")) alert(message(e));
+      notify(message(e), "error");
+      return false;
     }
   };
+
+  const copyText = async (text: string, label?: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(label || t("Copied to clipboard"), "success");
+    } catch {
+      notify(t("Could not access clipboard"), "error");
+    }
+  };
+
+  const openInventoryFilter = (preset: Record<string, string>) => {
+    inventoryPresetRef.current = preset;
+    go(1);
+  };
+
+  const consumeInventoryPreset = () => {
+    const p = inventoryPresetRef.current;
+    inventoryPresetRef.current = null;
+    return p;
+  };
+
   const edit = (p?: Item, copy = false) => {
     popup("");
     view("");
     editState({ p, copy });
   };
+
   const toggle = (v: string) => popup(menu === v ? "" : v);
+
   return (
     <Context.Provider
       value={{
@@ -330,8 +482,12 @@ export default function Home() {
         sys,
         version,
         refresh,
-        notify: tell,
+        notify,
+        confirmAction,
         run,
+        copyText,
+        openInventoryFilter,
+        consumeInventoryPreset,
         selected,
         select,
         edit,
@@ -339,12 +495,17 @@ export default function Home() {
         search,
         setSearch,
         date,
+        relativeDate,
       }}
     >
+      <a className="skip-link" href="#main-content">
+        {t("Skip to main content")}
+      </a>
       {mobile && (
         <button
+          type="button"
           className="shade"
-          aria-label="Close navigation"
+          aria-label={t("Close navigation")}
           onClick={() => drawer(false)}
         />
       )}
@@ -352,18 +513,19 @@ export default function Home() {
         <div className="side-brand">
           <Brand name={sys.settings.app} />
           <button
+            type="button"
             className="close-nav"
             aria-label={t("Close navigation")}
             onClick={() => drawer(false)}
           >
-            <X size={19} />
+            <X size={19} aria-hidden="true" />
           </button>
         </div>
         <nav aria-label={t("Workspace")}>
           {titles.map((label, i) => {
             const Icon = icons[i];
             return (
-              <div key={label}>
+              <div key={paths[i]}>
                 {[0, 4, 8].includes(i) && (
                   <small>
                     {t(
@@ -378,9 +540,12 @@ export default function Home() {
                 <a
                   href={"#" + paths[i]}
                   aria-current={screen === i ? "page" : undefined}
-                  onClick={() => drawer(false)}
+                  onClick={() => {
+                    navTriggeredClose.current = true;
+                    drawer(false);
+                  }}
                 >
-                  <Icon size={18} />
+                  <Icon size={18} aria-hidden="true" />
                   {label}
                 </a>
               </div>
@@ -388,16 +553,18 @@ export default function Home() {
           })}
         </nav>
         <div className="sidefoot">
-          <Network size={19} />
+          <Network size={19} aria-hidden="true" />
           <div>
             <b>{t("Self-hosted")}</b>
             <small>{t(sys.online ? "Worker online" : "Worker offline")}</small>
           </div>
         </div>
       </aside>
+
       <div className="workspace" inert={mobile}>
         <div className="top">
           <button
+            type="button"
             className="mobile"
             ref={menuButton}
             aria-expanded={mobile}
@@ -405,7 +572,7 @@ export default function Home() {
             aria-label={t("Navigation")}
             onClick={() => drawer(true)}
           >
-            <Menu size={19} />
+            <Menu size={19} aria-hidden="true" />
           </button>
           <form
             className="search"
@@ -414,21 +581,34 @@ export default function Home() {
               go(1);
             }}
           >
-            <Search size={18} />
+            <Search size={18} aria-hidden="true" />
             <input
               ref={input}
               type="search"
-              aria-label="Global proxy search"
+              aria-label={t("Global proxy search")}
               placeholder={t("Search proxies")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
             <kbd>Ctrl K</kbd>
           </form>
-          <button className="system" onClick={() => go(6)}>
+          <button
+            type="button"
+            className="system"
+            onClick={() => go(6)}
+            title={
+              sys.activeJobs > 0
+                ? t("{n} active jobs", { n: sys.activeJobs })
+                : undefined
+            }
+          >
             <Status v={sys.online ? "Worker online" : "Worker offline"} />
+            {sys.activeJobs > 0 && (
+              <span className="pill-live">{sys.activeJobs}</span>
+            )}
           </button>
           <button
+            type="button"
             title={t("Switch theme")}
             aria-label={t("Switch theme")}
             onClick={() => {
@@ -437,26 +617,37 @@ export default function Home() {
               change(v);
             }}
           >
-            {mode === "dark" ? <Sun /> : <Moon />}
+            {mode === "dark" ? (
+              <Sun aria-hidden="true" />
+            ) : (
+              <Moon aria-hidden="true" />
+            )}
           </button>
           <button
+            type="button"
             aria-label={t("Notifications")}
+            aria-haspopup="dialog"
+            aria-expanded={menu === "Notifications"}
             onClick={() => toggle("Notifications")}
           >
-            <Bell />
-            {!!sys.alerts.length && <i className="dot" />}
+            <Bell aria-hidden="true" />
+            {!!sys.alerts.length && <i className="dot" aria-hidden="true" />}
           </button>
           <button
+            type="button"
             className="profile"
             aria-label={t("Account")}
+            aria-haspopup="dialog"
+            aria-expanded={menu === "Account"}
             onClick={() => toggle("Account")}
           >
             <span>{sys.user[0].toUpperCase()}</span>
             <b>{sys.user}</b>
-            <ChevronDown size={14} />
+            <ChevronDown size={14} aria-hidden="true" />
           </button>
         </div>
-        <main className="content">
+
+        <main id="main-content" className="content">
           {err && (
             <ErrorBox
               error={
@@ -482,32 +673,42 @@ export default function Home() {
           }
         </main>
       </div>
+
       {menu && (
         <Modal title={menu} close={() => popup("")}>
           {menu === "Account" ? (
             <>
-              <p>{sys.user} · Administrator</p>
+              <p>
+                {sys.user} · {t("Administrator")}
+              </p>
               <div className="account-actions">
                 <button
+                  type="button"
                   onClick={() => {
                     popup("");
                     go(10);
                   }}
                 >
+                  <Settings size={16} aria-hidden="true" />
                   {t("Settings")}
-                </button>{" "}
-                <button onClick={() => popup("Change password")}>
-                  {t("Change password")}
-                </button>{" "}
+                </button>
                 <button
+                  type="button"
+                  onClick={() => popup("Change password")}
+                >
+                  <KeyRound size={16} aria-hidden="true" />
+                  {t("Change password")}
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
-                    run(async () => {
+                    void run(async () => {
                       await api("logout");
                       window.dispatchEvent(new Event("signedout"));
                     })
                   }
                 >
-                  <LogOut size={16} />
+                  <LogOut size={16} aria-hidden="true" />
                   {t("Sign out")}
                 </button>
               </div>
@@ -518,9 +719,29 @@ export default function Home() {
             sys.alerts.map((a) => (
               <article key={a.id}>
                 <div>
-                  {a.event}
-                  <p>{a.details}</p>
-                  <small>{date(a.at)}</small>
+                  <div className="row">
+                    <b>{a.event}</b>
+                    <Status v={a.result} />
+                  </div>
+                  {a.details && <p>{a.details}</p>}
+                  <small>
+                    {date(a.at)}
+                    {a.pid && (
+                      <>
+                        {" · "}
+                        <button
+                          type="button"
+                          className="link inline-link"
+                          onClick={() => {
+                            popup("");
+                            view(a.pid!);
+                          }}
+                        >
+                          {a.proxy_name || a.pid.slice(0, 8)}
+                        </button>
+                      </>
+                    )}
+                  </small>
                 </div>
               </article>
             ))
@@ -529,12 +750,37 @@ export default function Home() {
           )}
         </Modal>
       )}
-      {editor && <Editor {...editor} close={() => editState(undefined)} />}{" "}
+
+      {editor && <Editor {...editor} close={() => editState(undefined)} />}
       {detail && <Detail id={detail} close={() => view("")} />}
+      {confirmState && (
+        <ConfirmModal
+          title={confirmState.title}
+          body={confirmState.body}
+          confirmLabel={confirmState.confirmLabel}
+          danger={confirmState.danger}
+          onConfirm={() => resolveConfirm(true)}
+          onCancel={() => resolveConfirm(false)}
+        />
+      )}
+
       {toast && (
-        <button role="status" className="toast" onClick={() => tell("")}>
-          {toast}
-          <X size={16} />
+        <button
+          type="button"
+          role="status"
+          aria-live="polite"
+          className={"toast toast-" + toast.tone}
+          onClick={() => setToast(null)}
+        >
+          {toast.tone === "success" ? (
+            <CheckCircle2 size={16} aria-hidden="true" />
+          ) : toast.tone === "error" ? (
+            <AlertCircle size={16} aria-hidden="true" />
+          ) : (
+            <Info size={16} aria-hidden="true" />
+          )}
+          <span>{toast.text}</span>
+          <X size={15} aria-hidden="true" />
         </button>
       )}
     </Context.Provider>

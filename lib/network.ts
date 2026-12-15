@@ -25,8 +25,12 @@ export function allowed(ip: string, privateRanges: string[] = []) {
     return false;
   if (range === "private" || range === "uniqueLocal")
     return privateRanges.some((s) => {
-      const [net, n] = ipaddr.parseCIDR(s);
-      return a.kind() === net.kind() && a.match(net, n);
+      try {
+        const [net, n] = ipaddr.parseCIDR(s);
+        return a.kind() === net.kind() && a.match(net, n);
+      } catch {
+        return false;
+      }
     });
   return (
     range === "unicast" &&
@@ -93,20 +97,43 @@ const blank = (): Timing => ({
   http: null,
   dns: "Not checked",
 });
+const GEO_TTL_MS = 6 * 60 * 60 * 1000;
+const GEO_CACHE_MAX = 5000;
+const geoCache = new Map<
+  string,
+  { expires: number; data: Record<string, string> }
+>();
+export function clearGeoCache() {
+  geoCache.clear();
+}
 export async function intel(
   ip: string,
   s: Settings,
   key: string,
   signal: AbortSignal,
+  bypassCache = false,
 ) {
   check(allowed(ip), "A public IP is required");
   if (s.provider === "off") return {};
+  const cacheKey = s.provider + "|" + s.geo + "|" + ip;
+  const now = Date.now();
+  if (!bypassCache) {
+    const hit = geoCache.get(cacheKey);
+    if (hit && hit.expires > now) return { ...hit.data };
+    if (hit) geoCache.delete(cacheKey);
+  }
   const adapter = adapters[s.provider],
     u = trusted(s.geo, "GEO_URLS");
   u.pathname = u.pathname.replace(/\/?$/, "/") + ip + adapter.suffix;
   if (key) u.searchParams.set(adapter.key, key);
   const v = await transport(u, s, blank(), signal, undefined, pin);
-  return normalize(ip, v, s.provider, key);
+  const data = normalize(ip, v, s.provider, key);
+  if (geoCache.size >= GEO_CACHE_MAX) {
+    const oldest = geoCache.keys().next().value;
+    if (oldest) geoCache.delete(oldest);
+  }
+  geoCache.set(cacheKey, { expires: now + GEO_TTL_MS, data });
+  return { ...data };
 }
 export async function probe(
   s: Settings,

@@ -99,6 +99,7 @@ export const settings = z.object({
   threshold: num(1, 20).default(3),
   slow: num(1, 60000).default(1500),
   recover: z.boolean().default(true),
+  retentionDays: num(0, 3650).default(30),
   hours: num(1, 168).default(12),
   reliableUptime: num(50, 100).default(95),
   reliableChecks: num(1, 1000).default(5),

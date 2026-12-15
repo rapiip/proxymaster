@@ -7,7 +7,8 @@ test("isolated PostgreSQL, API, worker and selection lifecycle", async (t) => {
   const f = await fixture();
   const { pool, tx } = await import("../lib/db"),
     { POST } = await import("../app/api/[action]/route"),
-    { claim, runJob, tick } = await import("../lib/queue"),
+    { GET: HEALTH } = await import("../app/api/health/route"),
+    { claim, runJob, tick, pruneRetention } = await import("../lib/queue"),
     { record } = await import("../lib/monitor");
   t.after(async () => {
     if (!pool.ended) await pool.end();
@@ -531,10 +532,65 @@ test("isolated PostgreSQL, API, worker and selection lifecycle", async (t) => {
       const sel = await request("select", { id: prof.id, preview: true });
       assert.equal(sel.eligible, 1);
       assert.equal(sel.choices[0].id, safe.id);
+      // Verify enriched groups, detail recent sparkline, events proxy_name, changedOnly, cleanup, retention & /api/health
+      const sysAfter = await request("system");
+      const safeGroup = sysAfter.groups.find(
+        (g: { name: string }) => g.name === "Verified Safe",
+      );
+      assert.equal(safeGroup.verified, 1);
+      assert.equal(Number(safeGroup.uptime), 100);
+      assert.equal(typeof sysAfter.activeJobs, "number");
+      const safeDetail = await request("detail", { id: safe.id });
+      assert.equal(safeDetail.recent.length, 5);
+      // Record an exit IP change and verify changedOnly filter
+      await tx(async (c) => {
+        await record(c, safe.id, 0, { ...okResult, ip: "1.1.1.1" }, s);
+      });
+      const changed = await request("history", {
+        ids: [safe.id],
+        changedOnly: true,
+      });
+      assert.equal(changed.count, 1);
+      const evs = await request("events", { q: "safe.example" });
+      assert.ok(
+        evs.items.some(
+          (e: { proxy_name?: string }) => e.proxy_name === "safe.example:8080",
+        ),
+      );
+      // Disable unreliable proxies via cleanup action
+      const disabled = await request("cleanup", {
+        mode: "disable_unreliable",
+      });
+      assert.ok(disabled.affected >= 1);
+      assert.equal(
+        (await request("detail", { id: flaky.id })).item.enabled,
+        false,
+      );
+      // Delete offline proxies via cleanup action
+      const dead = await request("save", {
+        proxy: { host: "dead.example", port: 8080, monitor: false },
+      });
+      await tx(async (c) => {
+        for (let i = 0; i < s.threshold; i++)
+          await record(c, dead.id, 0, failResult, s);
+      });
+      const purged = await request("cleanup", { mode: "delete_offline" });
+      assert.ok(purged.affected >= 1);
+      assert.equal((await request("detail", { id: dead.id })).item, undefined);
+      // Verify health endpoint & retention pruning
+      const hr = await HEALTH();
+      assert.equal(hr.status, 200);
+      assert.equal((await hr.json()).database, true);
+      await pool.query(
+        "insert into events(at,event,details,result) values(now()-interval '45 days','Old','stale','OK')",
+      );
+      await pruneRetention(30);
+      assert.equal((await request("events", { q: "stale" })).count, 0);
     },
   );
   await t.test("database outage gives a sanitized 503", async () => {
     await pool.end();
     await request("system", {}, 503);
+    assert.equal((await HEALTH()).status, 503);
   });
 });
