@@ -1,4 +1,5 @@
 import { Backups } from "./backup";
+import { translate } from "./locale";
 import { useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -23,6 +24,7 @@ import {
   ms,
   type Data,
   type Field,
+  type System,
 } from "./common";
 
 const initial = {
@@ -32,6 +34,7 @@ const initial = {
   unstable: false,
   reliable: false,
   max: 0,
+  maxAgeMinutes: 0,
   cooldown: 0,
   retries: 1,
   sticky: false,
@@ -58,6 +61,8 @@ type Candidate = {
   host: string;
   port: number;
   protocol: string;
+  success: string | null;
+  tested: string | null;
 };
 
 type SimResult = {
@@ -65,10 +70,21 @@ type SimResult = {
   choices: Candidate[];
   backups: Candidate[];
   eligible: number;
+  excluded: Record<string, number>;
 };
 
+const exclusionLabels = {
+  disabled: "Disabled",
+  untested: "No check yet",
+  stale: "Measurement expired",
+  health: "Health is outside this profile's limits",
+  failures: "Too many consecutive failures",
+  cooldown: "Waiting for cooldown",
+  reliability: "Verified criteria not met",
+} as const;
+
 export function Rotation() {
-  const { sys, run, confirmAction, copyText, view, t } = useApp(),
+  const { sys, run, confirmAction, copyText, view, date, t } = useApp(),
     { data, error } =
       useData<{ id: string; name: string; config: Data }[]>("profiles"),
     [v, set] = useState<Data>(initial),
@@ -91,6 +107,13 @@ export function Rotation() {
       ],
     ],
     ["max", "Maximum current failures", "number", false, { min: 0, max: 100 }],
+    [
+      "maxAgeMinutes",
+      "Result age cap (minutes, 0 = automatic)",
+      "number",
+      false,
+      { min: 0, max: 129600 },
+    ],
     [
       "cooldown",
       "Cooldown after failure (seconds)",
@@ -126,7 +149,7 @@ export function Rotation() {
       <Panel title={id ? "Edit rotation" : "New rotation"}>
         <p>
           {t(
-            "Only enabled, healthy proxies qualify by default. Enable Verified stable only to restrict selection to proxies meeting your Settings reliability thresholds (≥{u}% uptime, ≥{c} checks).",
+            "Enabled, healthy proxies qualify while their latest result is within three check intervals. Set an age cap to choose a shorter limit. Verified also requires ≥{u}% uptime and ≥{c} checks on the current connection.",
             {
               u: sys.settings.reliableUptime,
               c: sys.settings.reliableChecks,
@@ -220,6 +243,11 @@ export function Rotation() {
                       {t("Max fail {n}", { n: Number(cfg.max) })}
                     </span>
                   )}
+                  {Number(cfg.maxAgeMinutes ?? 0) > 0 && (
+                    <span className="pill-meta">
+                      {t("Age cap {n} min", { n: Number(cfg.maxAgeMinutes) })}
+                    </span>
+                  )}
                   {Number(cfg.cooldown ?? 0) > 0 && (
                     <span className="pill-meta">
                       {t("Cooldown {n}s", { n: Number(cfg.cooldown) })}
@@ -245,11 +273,7 @@ export function Rotation() {
                       onClick={async () => {
                         setBusy(key);
                         await run(async () => {
-                          const res = await api<{
-                            choices: Candidate[];
-                            backups: Candidate[];
-                            eligible: number;
-                          }>("select", {
+                          const res = await api<Omit<SimResult, "profile">>("select", {
                             id: p.id,
                             preview: i === 0,
                             release: i === 2,
@@ -318,12 +342,12 @@ export function Rotation() {
                   {t("Simulation result")} — {result.profile}
                 </b>
               </div>
-              <span className="badge Verified">
+              <span className={`badge ${result.eligible ? "Verified" : "Watch"}`}>
                 {t("{n} eligible", { n: result.eligible })}
               </span>
             </div>
 
-            <div className="sim-section">
+            {result.choices.length > 0 && <div className="sim-section">
               <small>{t("Selected proxies")}</small>
               <div className="sim-list">
                 {result.choices.map((c, idx) => (
@@ -338,6 +362,7 @@ export function Rotation() {
                         {c.name}
                       </button>
                       <small className="mono">{endpointUrl(c)}</small>
+                      {c.tested && <small>{t("Last checked {at}", { at: date(c.tested) })}</small>}
                     </div>
                     <div className="row">
                       <span
@@ -363,7 +388,24 @@ export function Rotation() {
                   </div>
                 ))}
               </div>
-            </div>
+            </div>}
+
+            {!result.eligible && (
+              <p>{t(Object.keys(result.excluded).length > 0
+                ? "No proxies match this profile yet. Review the reasons and run fresh checks where needed."
+                : "No proxies belong to this pool yet.")}</p>
+            )}
+            {Object.keys(result.excluded).length > 0 && (
+              <div className="sim-section">
+                <small>{t("Why proxies were excluded")}</small>
+                <ul>
+                  {Object.entries(exclusionLabels).filter(([key]) => result.excluded[key] > 0)
+                    .map(([key, label]) => (
+                      <li key={key}>{t(label)} · {result.excluded[key]}</li>
+                    ))}
+                </ul>
+              </div>
+            )}
 
             {result.backups.length > 0 && (
               <div className="sim-section">
@@ -419,11 +461,16 @@ export function Rotation() {
 }
 
 export function SettingsView() {
-  const { sys, run, t } = useApp(),
-    [v, set] = useState<Data>({ ...sys.settings }),
-    [key, secret] = useState(""),
-    [clear, remove] = useState(false),
-    [saving, setSaving] = useState(false);
+  const { sys, run, notify, t, settingsDraft, setSettingsDraft, applySettings } = useApp();
+  const [saving, setSaving] = useState(false);
+  const { values, key, clear } = settingsDraft;
+  const v = { ...sys.settings, ...values };
+  const set = (next: Data) => {
+    const changed = Object.fromEntries(Object.entries(sys.settings).flatMap(([name, original]) =>
+      String(next[name] ?? "") !== String(original ?? "") ? [[name, next[name]]] : [],
+    ));
+    setSettingsDraft((draft) => ({ ...draft, values: changed }));
+  };
 
   const timezones = useMemo(() => {
     try {
@@ -439,12 +486,7 @@ export function SettingsView() {
   const invalidReliability =
     Number(v.watchUptime) >= Number(v.reliableUptime);
 
-  const isDirty = useMemo(() => {
-    if (key || clear) return true;
-    return Object.entries(sys.settings).some(
-      ([k, orig]) => String(v[k] ?? "") !== String(orig ?? ""),
-    );
-  }, [v, sys.settings, key, clear]);
+  const isDirty = Boolean(key || clear || Object.keys(values).length);
 
   const parts: Record<string, Field[]> = {
     general: [
@@ -511,11 +553,12 @@ export function SettingsView() {
       ],
       [
         "retentionDays",
-        "History retention (days, 0 = keep forever)",
+        "Raw history retention (days, 0 = keep forever)",
         "number",
         false,
         { min: 0, max: 3650 },
       ],
+      ["aggregateRetentionDays", "Hourly summary retention (days, 0 = keep forever)", "number", false, { min: 0, max: 3650 }],
     ],
     reliability: [
       [
@@ -573,18 +616,18 @@ export function SettingsView() {
         className="stack settings"
         onSubmit={async (e) => {
           e.preventDefault();
-          if (invalidReliability) return;
+          if (!isDirty || saving || invalidReliability) return;
           setSaving(true);
-          const ok = await run(async () => {
-            await api("settings", { settings: v, key, clear });
-            secret("");
-            remove(false);
-            localStorage.removeItem("theme");
-            location.reload();
+          await run(async () => {
+            const saved = await api<{ settings: System["settings"]; keyed: boolean }>("settings", { settings: v, key, clear });
+            applySettings(saved.settings, saved.keyed);
+            setSettingsDraft((draft) => draft === settingsDraft ? { values: {}, key: "", clear: false } : draft);
+            notify(translate(saved.settings.language, "Settings saved"), "success");
           });
-          if (!ok) setSaving(false);
+          setSaving(false);
         }}
       >
+        <fieldset className="settings-fields" disabled={saving}>
         {Object.entries(parts).map(([title, fields]) => (
           <Panel title={human(title)} key={title}>
             <Fields fields={fields} value={v} set={set} />
@@ -637,14 +680,17 @@ export function SettingsView() {
                     { state: t(sys.keyed ? "stored" : "unset") },
                   )}
                   value={key}
-                  onChange={secret}
+                  onChange={(value) => setSettingsDraft((draft) => ({ ...draft, key: value }))}
                   autoComplete="new-password"
                 />
                 <label className="check">
                   <input
                     type="checkbox"
                     checked={clear}
-                    onChange={(e) => remove(e.target.checked)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setSettingsDraft((draft) => ({ ...draft, clear: checked }));
+                    }}
                   />
                   {t("Clear saved key")}
                 </label>
@@ -652,6 +698,7 @@ export function SettingsView() {
             )}
           </Panel>
         ))}
+        </fieldset>
 
         <div className="save-bar">
           {isDirty && (
@@ -662,11 +709,8 @@ export function SettingsView() {
               </span>
               <button
                 type="button"
-                onClick={() => {
-                  set({ ...sys.settings });
-                  secret("");
-                  remove(false);
-                }}
+                onClick={() => setSettingsDraft({ values: {}, key: "", clear: false })}
+                disabled={saving}
               >
                 <RotateCcw size={14} aria-hidden="true" />
                 {t("Reset")}
@@ -675,7 +719,7 @@ export function SettingsView() {
           )}
           <button
             className="primary"
-            disabled={saving || invalidReliability}
+            disabled={!isDirty || saving || invalidReliability}
           >
             {saving && <Loader2 size={15} className="spin" aria-hidden="true" />}
             {t("Save settings")}

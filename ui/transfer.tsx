@@ -1,10 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Clipboard,
   Download,
   Copy,
   Upload,
-  Loader2,
   AlertTriangle,
 } from "lucide-react";
 import {
@@ -12,19 +11,29 @@ import {
   useApp,
   useData,
   Panel,
+  Button,
   Jobs,
   Select,
   Pager,
   ErrorBox,
   Status,
+  go,
   PasswordField,
   groupOptions,
   protocols,
   reliabilities,
   type Choice,
-  type Page,
-  type Item,
 } from "./common";
+import {
+  exportFormats,
+  exportSample,
+  maxRequestBytes,
+  maxTransferRecords,
+  renderImportIssues,
+  type ExportOptions,
+  type ImportIssue,
+} from "../lib/transfer-format";
+import { useInventoryScope } from "./inventory-view-controls";
 
 type Preview = {
   row: number;
@@ -33,36 +42,125 @@ type Preview = {
   address?: string;
 };
 
+function downloadFile(content: string, filename: string, type: string) {
+  const link = document.createElement("a");
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
 export function ImportView() {
-  const { sys, run, t } = useApp(),
+  const { sys, run, notify, openCheckRun, t } = useApp(),
     [raw, set] = useState(""),
     [gid, group] = useState(""),
     [rows, preview] = useState<Preview[]>([]),
     [tab, setTab] = useState<"all" | "valid" | "duplicates" | "invalid">("all"),
     [offset, move] = useState(0),
-    [validated, mark] = useState(""),
+    [validated, mark] = useState(false),
     [dragging, setDragging] = useState(false),
-    [busy, setBusy] = useState("");
+    [sourceLoading, setSourceLoading] = useState(false),
+    [busy, setBusy] = useState(""),
+    [report, setReport] = useState(""),
+    [checking, setChecking] = useState("");
+  const revision = useRef(0);
+  const sourceRequest = useRef(0);
 
   const update = (v: string) => {
+    revision.current++;
+    sourceRequest.current++;
+    setSourceLoading(false);
     set(v);
     preview([]);
     setTab("all");
     move(0);
-    mark("");
+    mark(false);
+  };
+
+  const readSource = (load: () => Promise<string>) => {
+    const request = ++sourceRequest.current;
+    setSourceLoading(true);
+    void run(async () => {
+      const value = await load();
+      if (sourceRequest.current === request) update(value);
+    }).finally(() => {
+      if (sourceRequest.current === request) setSourceLoading(false);
+    });
   };
 
   const readFile = (f?: File) => {
     if (!f) return;
-    void run(async () => {
-      if (f.size > 8000000) throw Error(t("Split files over 8 MB"));
-      update(await f.text());
+    readSource(async () => {
+      if (f.size > maxRequestBytes) throw Error(t("Split requests larger than 8 MiB"));
+      return f.text();
     });
   };
 
   const invalid = rows.filter((x) => x.error).length,
     duplicates = rows.filter((x) => x.duplicate).length,
     valid = rows.length - invalid - duplicates;
+
+  function checkSize(input: { raw: string; gid?: string | null }) {
+    if (new Blob([JSON.stringify(input)]).size > maxRequestBytes)
+      throw Error(t("Split requests larger than 8 MiB"));
+  }
+
+  async function validateSource() {
+    const source = { raw, revision: revision.current, request: sourceRequest.current };
+    setBusy("preview");
+    await run(async () => {
+      checkSize({ raw: source.raw });
+      const result = await api<Preview[]>("preview", { raw: source.raw });
+      if (revision.current !== source.revision || sourceRequest.current !== source.request) return;
+      preview(result);
+      mark(true);
+      setTab("all");
+      move(0);
+    });
+    setBusy("");
+  }
+
+  async function enqueueImport() {
+    const source = { raw, gid: gid || null, revision: revision.current, request: sourceRequest.current };
+    setBusy("import");
+    await run(async () => {
+      checkSize({ raw: source.raw, gid: source.gid });
+      await api("import", { raw: source.raw, gid: source.gid });
+      if (revision.current === source.revision && sourceRequest.current === source.request) update("");
+    }, t("Import queued"));
+    setBusy("");
+  }
+
+  function downloadPreviewIssues() {
+    const issues: ImportIssue[] = rows.flatMap((row): ImportIssue[] => {
+      if (row.error)
+        return [{ row: row.row, status: "invalid", reason: t(row.error) }];
+      if (row.duplicate)
+        return [{ row: row.row, status: "duplicate", reason: t("Endpoint already exists or repeats in the source") }];
+      return [];
+    });
+    downloadFile(renderImportIssues(issues), "import-preview-issues.csv", "text/csv;charset=utf-8");
+  }
+
+  async function downloadImportIssues(id: string) {
+    setReport(id);
+    await run(async () => {
+      const csv = await api<string>("import-report", { id }, true);
+      downloadFile(csv, "import-" + id.slice(0, 8) + "-issues.csv", "text/csv;charset=utf-8");
+    });
+    setReport("");
+  }
+
+  async function checkImported(id: string) {
+    setChecking(id);
+    await run(async () => {
+      const result = await api<{ id: string | null }>("check-import", { id });
+      if (result.id) openCheckRun(result.id);
+      else notify(t("No imported proxies are available to check"), "info");
+    });
+    setChecking("");
+  }
 
   const filtered = useMemo(() => {
     if (tab === "valid") return rows.filter((x) => !x.error && !x.duplicate);
@@ -81,15 +179,10 @@ export function ImportView() {
       <Panel
         title="Import source"
         tools={
-          <button
-            type="button"
-            onClick={() =>
-              run(async () => update(await navigator.clipboard.readText()))
-            }
-          >
+          <Button onClick={() => readSource(() => navigator.clipboard.readText())}>
             <Clipboard size={16} aria-hidden="true" />
             {t("Paste clipboard")}
-          </button>
+          </Button>
         }
       >
         <p>
@@ -136,45 +229,23 @@ export function ImportView() {
           <summary>{t("Supported formats")}</summary>
           <pre>{`TXT:   203.0.113.10:8080\n       socks5://user:pass@203.0.113.10:1080\nCSV:   host,port,protocol,username,password\nJSON:  [{"host":"203.0.113.10","port":8080,"protocol":"http"}]\nJSONL: {"host":"203.0.113.10","port":8080}`}</pre>
         </details>
-        <Select
-          label="Target group"
-          value={gid}
-          blank="Ungrouped"
-          options={groupOptions(sys.groups)}
-          set={group}
-        />
+        {sourceLoading && <small role="status">{t("Reading source…")}</small>}
         <div className="row">
-          <button
-            type="button"
-            className="primary"
-            disabled={!raw.trim() || busy === "preview"}
-            onClick={async () => {
-              setBusy("preview");
-              await run(async () => {
-                preview(await api<Preview[]>("preview", { raw }));
-                mark(raw);
-                setTab("all");
-                move(0);
-              });
-              setBusy("");
-            }}
+          <Button
+            variant="primary"
+            busy={busy === "preview"}
+            disabled={!raw.trim() || busy === "import" || sourceLoading}
+            onClick={() => void validateSource()}
           >
-            {busy === "preview" && (
-              <Loader2 size={15} className="spin" aria-hidden="true" />
-            )}
-            {t("Validate and preview")}
-          </button>
-          <button
-            type="button"
-            disabled={!raw}
-            onClick={() => update("")}
-          >
+            {t(busy === "preview" ? "Validating records…" : "Validate and preview")}
+          </Button>
+          <Button variant="ghost" disabled={!raw} onClick={() => update("")}>
             {t("Clear")}
-          </button>
+          </Button>
         </div>
       </Panel>
 
-      {!!rows.length && validated === raw && (
+      {!!rows.length && validated && (
         <Panel title="Preview">
           <p className="preview-summary">{summaryLine}</p>
           <div className="tiers" role="group" aria-label={t("Preview")}>
@@ -214,7 +285,7 @@ export function ImportView() {
                 )}
               </div>
               {r.error ? (
-                <span className="badge Failed">{r.error}</span>
+                <span className="badge Failed">{t(r.error)}</span>
               ) : r.duplicate ? (
                 <Status v="Duplicate" />
               ) : (
@@ -229,29 +300,60 @@ export function ImportView() {
             <p>{t("No rows match this preview filter.")}</p>
           )}
           <Pager offset={offset} set={move} count={filtered.length} />
+          {!!valid && (
+            <Select
+              label="Target group"
+              value={gid}
+              blank="Ungrouped"
+              options={groupOptions(sys.groups)}
+              set={group}
+            />
+          )}
           <div className="row action-gap">
-            <button
-              type="button"
-              className="primary"
-              disabled={!valid || busy === "import"}
-              onClick={async () => {
-                setBusy("import");
-                await run(async () => {
-                  await api("import", { raw, gid: gid || null });
-                  update("");
-                }, t("Import queued"));
-                setBusy("");
-              }}
+            <Button
+              variant="primary"
+              busy={busy === "import"}
+              disabled={!valid || busy === "preview" || sourceLoading}
+              onClick={() => void enqueueImport()}
             >
-              {busy === "import" && (
-                <Loader2 size={15} className="spin" aria-hidden="true" />
-              )}
-              {t("Import valid records")}
-            </button>
+              {t(busy === "import" ? "Queueing import…" : "Import valid records")}
+            </Button>
+            {(invalid > 0 || duplicates > 0) && (
+              <Button onClick={downloadPreviewIssues}>
+                <Download size={16} aria-hidden="true" />
+                {t("Download preview issues")}
+              </Button>
+            )}
           </div>
         </Panel>
       )}
-      <Jobs imports />
+      <Jobs
+        imports
+        actions={(job) => (
+          <>
+            {job.report_available && !["queued", "running"].includes(job.state) && (
+              <Button
+                size="compact"
+                busy={report === job.id}
+                disabled={!!report}
+                onClick={() => void downloadImportIssues(job.id)}
+              >
+                {t(report === job.id ? "Downloading report…" : "Download import issues")}
+              </Button>
+            )}
+            {job.state === "done" && job.check_available && (
+              <Button
+                size="compact"
+                busy={checking === job.id}
+                disabled={!!checking}
+                onClick={() => void checkImported(job.id)}
+              >
+                {t("Check imported proxies")}
+              </Button>
+            )}
+          </>
+        )}
+      />
     </div>
   );
 }
@@ -322,46 +424,11 @@ function ChipGroup({
   );
 }
 
-function renderSample(format: string, template: string, mode: string) {
-  const auth =
-    mode === "omit"
-      ? undefined
-      : mode === "masked"
-        ? { username: "***", password: "***" }
-        : { username: "alice", password: "secret" };
-  const hp = "203.0.113.10:8080";
-  const prefix = auth ? `${auth.username}:${auth.password}@` : "";
-  const proxy =
-    template === "host"
-      ? hp
-      : template === "legacy"
-        ? hp + (auth ? `:${auth.username}:${auth.password}` : "")
-        : "http://" + (template === "auth" ? prefix : "") + hp;
-
-  const row: Record<string, unknown> = {
-    name: "US-Edge-01",
-    protocol: "http",
-    host: "203.0.113.10",
-    port: 8080,
-    ...(template === "legacy" || template === "auth" ? auth || {} : {}),
-    proxy,
-  };
-  if (format === "txt") return proxy;
-  if (format === "json") return JSON.stringify([row], null, 2);
-  if (format === "jsonl") return JSON.stringify(row);
-  const keys = Object.keys(row);
-  return (
-    keys.join(",") +
-    "\n" +
-    keys.map((k) => `"${String(row[k])}"`).join(",")
-  );
-}
-
 export function ExportView() {
   const { sys, selected, run, notify, confirmAction, t } = useApp(),
-    [format, fmt] = useState("txt"),
-    [template, tpl] = useState("url"),
-    [mode, mask] = useState("omit"),
+    [format, fmt] = useState<ExportOptions["format"]>("txt"),
+    [template, tpl] = useState<ExportOptions["template"]>("url"),
+    [mode, mask] = useState<ExportOptions["mode"]>("omit"),
     [password, pw] = useState(""),
     [scope, choose] = useState(selected.length ? "Selection" : "All"),
     [healthy, health] = useState(false),
@@ -371,7 +438,9 @@ export function ExportView() {
     [types, ps] = useState<string[]>([]),
     [busy, setBusy] = useState("");
 
-  const filter = {
+  const carried = useInventoryScope("export");
+  const scopeUnavailable = carried.requested && !carried.scope;
+  const filter = carried.scope?.filter ?? {
     ids: scope === "Selection" ? selected : undefined,
     status: healthy ? "Healthy" : undefined,
     reliability: reliability || undefined,
@@ -380,27 +449,25 @@ export function ExportView() {
     protocols: types.length ? types : undefined,
   };
 
-  const { data, error, pending } = useData<Page<Item>>("inventory", {
-    filter,
-    size: 1,
-  });
-
-  const disabled =
-    pending ||
-    !!error ||
-    !data?.count ||
-    (mode === "include" && !password) ||
-    Boolean(busy);
+  const { data, current, error, pending } = useData<{
+    count: number;
+    countries: string[];
+  }>("export-preview", { filter }, false, 0, !scopeUnavailable);
 
   const templateMismatch =
     mode !== "omit" && template !== "auth" && template !== "legacy";
+  const overLimit = (current?.count ?? 0) > maxTransferRecords;
+  const disabled =
+    scopeUnavailable || !current?.count || overLimit || templateMismatch ||
+    (mode === "include" && !password) || Boolean(busy);
 
   const sample = useMemo(
-    () => renderSample(format, template, mode),
+    () => exportSample({ format, template, mode }),
     [format, template, mode],
   );
 
   const release = async (copy: boolean) => {
+    if (disabled) return;
     if (mode === "include") {
       const ok = await confirmAction({
         title: t("Release credentials"),
@@ -433,13 +500,7 @@ export function ExportView() {
         await navigator.clipboard.writeText(content);
         notify(t("Copied to clipboard"), "success");
       } else {
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(
-          new Blob([content], { type: "application/octet-stream" }),
-        );
-        a.download = "proxies." + format;
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+        downloadFile(content, "proxies." + format, "application/octet-stream");
       }
     });
     setBusy("");
@@ -447,6 +508,19 @@ export function ExportView() {
 
   return (
     <Panel title="Export configuration" busy={pending && !!data}>
+      {carried.requested ? (
+        <div className="inset-panel">
+          {carried.scope ? (
+            <p>{t("Scope from Proxy Manager")}: <strong>{carried.scope.label}</strong></p>
+          ) : (
+            <ErrorBox error={t("This inventory scope has expired or belongs to another tab. Reopen it from Proxy Manager.")} />
+          )}
+          <div className="row">
+            <Button onClick={() => go(1)}>{t("Return to Proxy Manager")}</Button>
+            <Button onClick={() => go(8)}>{t("Use export filters")}</Button>
+          </div>
+        </div>
+      ) : <>
       <div className="fields">
         <Select
           label={t("Scope ({n} selected in Proxy Manager)", {
@@ -500,14 +574,15 @@ export function ExportView() {
           "Leave groups, countries or protocols empty to include all values.",
         )}
       </p>
+      </>}
 
       <div className="fields">
         <Select
           label="File type"
-          options={["txt", "csv", "json", "jsonl"]}
+          options={[...exportFormats]}
           translateOptions={false}
           value={format}
-          set={fmt}
+          set={(value) => fmt(value as ExportOptions["format"])}
         />
         <Select
           label="Proxy template"
@@ -518,16 +593,16 @@ export function ExportView() {
             ["url", "protocol://host:port"],
             ["auth", "protocol://username:password@host:port"],
           ]}
-          set={tpl}
+          set={(value) => tpl(value as ExportOptions["template"])}
         />
         <Select
           label="Credentials"
           value={mode}
           options={["omit", "masked", "include"]}
           set={(v) => {
-            mask(v);
+            mask(v as ExportOptions["mode"]);
             pw("");
-            if (v !== "omit") tpl("auth");
+            if (v !== "omit" && template !== "auth" && template !== "legacy") tpl("auth");
           }}
         />
       </div>
@@ -540,6 +615,13 @@ export function ExportView() {
               "Selected template omits credentials. Switch to an auth or legacy template to include them.",
             )}
           </span>
+        </div>
+      )}
+
+      {overLimit && (
+        <div className="callout callout-warn" role="status">
+          <AlertTriangle size={17} aria-hidden="true" />
+          <span>{t("Filter to {n} proxies or fewer before exporting.", { n: maxTransferRecords.toLocaleString(sys.settings.language) })}</span>
         </div>
       )}
 
@@ -561,35 +643,27 @@ export function ExportView() {
       <footer>
         <b>
           {t("{n} matching proxies", {
-            n: pending && !data ? "…" : data?.count ?? 0,
+            n: current?.count ?? (error ? "—" : "…"),
           })}
         </b>
         <div className="row">
-          <button
-            type="button"
+          <Button
+            busy={busy === "copy"}
             disabled={disabled}
             onClick={() => void release(true)}
           >
-            {busy === "copy" ? (
-              <Loader2 size={15} className="spin" aria-hidden="true" />
-            ) : (
-              <Copy size={16} aria-hidden="true" />
-            )}
+            {busy !== "copy" && <Copy size={16} aria-hidden="true" />}
             {t("Copy")}
-          </button>
-          <button
-            type="button"
-            className="primary"
+          </Button>
+          <Button
+            variant="primary"
+            busy={busy === "download"}
             disabled={disabled}
             onClick={() => void release(false)}
           >
-            {busy === "download" ? (
-              <Loader2 size={15} className="spin" aria-hidden="true" />
-            ) : (
-              <Download size={16} aria-hidden="true" />
-            )}
+            {busy !== "download" && <Download size={16} aria-hidden="true" />}
             {t("Download")}
-          </button>
+          </Button>
         </div>
       </footer>
     </Panel>

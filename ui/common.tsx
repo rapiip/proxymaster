@@ -20,9 +20,13 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import type { Settings } from "../lib/schema";
+import { productName } from "../lib/brand";
+import { translate } from "./locale";
 
 export type Data = Record<string, unknown>;
 export type ToastTone = "info" | "success" | "error";
+export type ToastAction = { label: string; href: string };
+export type SettingsDraft = { values: Data; key: string; clear: boolean };
 
 export type ConfirmOptions = {
   title: string;
@@ -56,6 +60,14 @@ export type Item = {
   passed?: number | string;
   uptime?: number | string | null;
   reliability?: string;
+  stale?: boolean;
+  max_age_minutes?: number;
+  measurement_generation?: number;
+  success?: string | null;
+  failed?: string | null;
+  observed_geo?: Record<string, string>;
+  observed_geo_at?: string | null;
+  manual_geo?: Record<string, string>;
   ip: string | null;
   tested: string | null;
   group: string | null;
@@ -84,6 +96,8 @@ export type Job = {
   created: string;
   pid: string | null;
   proxy_name?: string | null;
+  report_available?: boolean;
+  check_available?: boolean;
 };
 
 export type EventRow = {
@@ -102,6 +116,7 @@ export type RecentCheck = {
   ok: boolean;
   latency: number | null;
   error: string | null;
+  measurement_generation?: number | null;
 };
 
 export type System = {
@@ -109,6 +124,9 @@ export type System = {
   online: boolean;
   heartbeat: string;
   activeJobs: number;
+  oldestActiveJob: string | null;
+  unreadIncidents: number;
+  maintenance?: { overdue: number; oldest_raw: string | null; oldest_hourly: string | null; raw_pending: boolean; hourly_pending: boolean };
   settings: Settings;
   groups: Group[];
   jobs: Job[];
@@ -120,7 +138,7 @@ export type System = {
   loginLimit: number;
 };
 
-export type Point = { at: string; latency: number | null; checks: number };
+export type Point = { at: string; latency: number | null; checks: number | string; passed?: number | string };
 
 export type Page<T> = {
   items: T[];
@@ -128,6 +146,7 @@ export type Page<T> = {
   countries: string[];
   providers: string[];
   tiers?: Record<string, number>;
+  hours?: number;
   stats: Data;
   trend: Point[];
   comparison: ({ id: string; name: string; checks: number } & Data)[];
@@ -209,7 +228,12 @@ export async function api<T = Data>(
     window.dispatchEvent(new Event("signedout"));
   if (!r.ok) {
     const err = await r.json().catch(() => ({}));
-    throw Error(err.error || "Request failed (" + r.status + ")");
+    const fallback = "Request failed (" + r.status + ")";
+    const error = typeof err.error === "string" ? err.error : fallback;
+    if (err.code === "invalid_input") {
+      throw Error(translate(document.documentElement.lang, "Invalid input. Check the affected fields.") + " " + error);
+    }
+    throw Error(error);
   }
   return file ? ((await r.text()) as T) : r.json();
 }
@@ -219,7 +243,8 @@ export const Context = createContext<{
   sys: System;
   version: number;
   refresh: () => void;
-  notify: (s: string, tone?: ToastTone) => void;
+  notify: (s: string, tone?: ToastTone, action?: ToastAction) => void;
+  registerToastHost: (host: HTMLDivElement) => () => void;
   confirmAction: (opts: ConfirmOptions) => Promise<boolean>;
   run: (fn: () => Promise<unknown>, msg?: string) => Promise<boolean>;
   copyText: (text: string, label?: string) => Promise<void>;
@@ -231,6 +256,11 @@ export const Context = createContext<{
   view: (id: string) => void;
   search: string;
   setSearch: (v: string) => void;
+  settingsDraft: SettingsDraft;
+  setSettingsDraft: React.Dispatch<React.SetStateAction<SettingsDraft>>;
+  applySettings: (settings: System["settings"], keyed: boolean) => void;
+  checkRunId: string;
+  openCheckRun: (id: string) => void;
   date: (v: unknown) => string;
   relativeDate: (v: unknown) => string;
 }>(null!);
@@ -280,7 +310,12 @@ export function useData<T>(
 ) {
   const { version } = useApp(),
     key = JSON.stringify(b),
-    [result, set] = useState<{ action: string; key: string; data: T }>(),
+    [result, set] = useState<{
+      action: string;
+      key: string;
+      version: number;
+      data: T;
+    }>(),
     [error, fail] = useState("");
   useEffect(() => {
     if (!enabled) return;
@@ -290,7 +325,7 @@ export function useData<T>(
         try {
           const v = await api<T>(action, JSON.parse(key), false, signal);
           if (alive) {
-            set({ action, key, data: v });
+            set({ action, key, version, data: v });
             fail("");
           }
         } catch (e) {
@@ -307,15 +342,51 @@ export function useData<T>(
   }, [action, key, version, poll, delay, enabled]);
   const pending =
     enabled && (result?.action !== action || result?.key !== key);
+  const current = enabled && !pending && !error && result?.version === version;
   return {
     data: enabled ? result?.data : undefined,
+    current: current ? result?.data : undefined,
     error: enabled ? error : "",
     pending,
     initial: enabled && !result,
   };
 }
 
-export function Brand({ name = "My Proxy Manager" }: { name?: string }) {
+export function Button({
+  variant = "secondary",
+  size = "regular",
+  busy = false,
+  type = "button",
+  disabled,
+  className,
+  children,
+  ...props
+}: React.ComponentProps<"button"> & {
+  variant?: "primary" | "secondary" | "ghost" | "danger";
+  size?: "regular" | "compact" | "icon";
+  busy?: boolean;
+}) {
+  const classes = [
+    "button",
+    `button-${size}`,
+    variant === "danger" ? "danger-solid" : variant === "ghost" ? "button-ghost" : variant,
+    className,
+  ].filter(Boolean).join(" ");
+  return (
+    <button
+      {...props}
+      type={type}
+      className={classes}
+      disabled={disabled || busy}
+      aria-busy={busy || undefined}
+    >
+      {busy && <Loader2 size={15} className="spin" aria-hidden="true" />}
+      {children}
+    </button>
+  );
+}
+
+export function Brand({ name = productName }: { name?: string }) {
   return (
     <div className="brand">
       <span>
@@ -336,17 +407,19 @@ export function Empty({ children }: { children: React.ReactNode }) {
 }
 
 export function ErrorBox({ error }: { error?: string }) {
+  const context = useContext(Context);
   return error ? (
     <p className="error" role="alert">
-      {error}
+      {context?.t(error) ?? error}
     </p>
   ) : null;
 }
 
 export function UpdatingBar({ active }: { active: boolean }) {
+  const { t } = useApp();
   if (!active) return null;
   return (
-    <div className="updating-bar" role="status" aria-label="Updating">
+    <div className="updating-bar" role="status" aria-label={t("Updating")}>
       <span />
     </div>
   );
@@ -387,7 +460,7 @@ export function PageHeading({
   const { refresh, edit, t } = useApp();
   return (
     <header className="heading">
-      <h1>{title}</h1>
+      <h1 tabIndex={-1}>{title}</h1>
       <div className="row">
         <button
           aria-label={t("Refresh")}
@@ -450,17 +523,21 @@ export function Modal({
   close: () => void;
   children: React.ReactNode;
 }) {
-  const { t } = useApp();
+  const { t, registerToastHost } = useApp();
   const ref = useRef<HTMLDialogElement>(null);
+  const toastHost = useRef<HTMLDivElement>(null);
   const label = rawTitle ? title : t(title);
   useEffect(() => {
     const d = ref.current;
-    if (!d) return;
+    const host = toastHost.current;
+    if (!d || !host) return;
     if (!d.open) d.showModal();
+    const unregister = registerToastHost(host);
     return () => {
+      unregister();
       if (d.open) d.close();
     };
-  }, []);
+  }, [registerToastHost]);
   return (
     <dialog
       ref={ref}
@@ -480,6 +557,7 @@ export function Modal({
             <X size={17} aria-hidden="true" />
           </button>
         </header>
+        <div ref={toastHost} className="dialog-toast-host" />
         {children}
       </div>
     </dialog>
@@ -926,7 +1004,10 @@ export function Fields({
   );
 }
 
-export function Jobs({ imports = false }: { imports?: boolean }) {
+export function Jobs({ imports = false, actions }: {
+  imports?: boolean;
+  actions?: (job: Job) => React.ReactNode;
+}) {
   const { sys, run, date, view, confirmAction, t } = useApp(),
     jobs = imports ? sys.imports : sys.jobs,
     hasPending = jobs.some((j) => ["queued", "running"].includes(j.state)),
@@ -1009,6 +1090,7 @@ export function Jobs({ imports = false }: { imports?: boolean }) {
               </div>
               <div className="row">
                 <Status v={j.state} />
+                {actions?.(j)}
                 {["queued", "running"].includes(j.state) && (
                   <button
                     type="button"

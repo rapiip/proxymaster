@@ -1,40 +1,51 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { pool, tx, open, log, Problem, type DB } from "./db";
 import { parseRows, save } from "./inventory";
+import type { ImportIssue } from "./transfer-format";
 import { probe } from "./network";
 import { record } from "./monitor";
 import { settings } from "./schema";
-let lastPrune = 0;
-export async function pruneRetention(days: number) {
-  if (days <= 0) return;
-  await pool.query(
-    "delete from tests where id in (select id from tests where at<now()-$1*interval '1 day' limit 5000)",
-    [days],
-  );
-  await pool.query(
-    "delete from jobs where id in (select id from jobs where state in ('done','failed','cancelled','skipped') and updated<now()-$1*interval '1 day' limit 5000)",
-    [days],
-  );
-  await pool.query(
-    "delete from events where id in (select id from events where at<now()-$1*interval '1 day' limit 5000)",
-    [days],
-  );
+const retentionBatchSize = 5_000;
+let nextPrune = 0;
+export async function pruneRetention(days: number, aggregateDays = 0) {
+  const raw = days > 0 ? [
+    pool.query("delete from tests where id in (select id from tests where at<now()-$1*interval '1 day' order by at,id limit $2)", [days, retentionBatchSize]),
+    pool.query("delete from jobs where id in (select id from jobs where state in ('done','failed','cancelled','skipped') and updated<now()-$1*interval '1 day' order by updated,id limit $2)", [days, retentionBatchSize]),
+    pool.query("delete from events where id in (select id from events where at<now()-$1*interval '1 day' order by at,id limit $2)", [days, retentionBatchSize]),
+    pool.query("delete from incidents where id in (select id from incidents where recovered_at<now()-$1*interval '1 day' order by recovered_at,id limit $2)", [days, retentionBatchSize]),
+  ] : [];
+  if (days > 0) {
+    raw.push(pool.query(
+      "delete from check_runs where id in (select r.id from check_runs r where r.created<now()-$1*interval '1 day' and not exists(select from jobs j where j.run_id=r.id and (j.state in ('queued','running') or j.updated>=now()-$1*interval '1 day')) order by r.created,r.id limit $2)",
+      [days, retentionBatchSize],
+    ));
+  }
+  if (aggregateDays > 0) {
+    raw.push(pool.query(
+      "delete from hourly h using (select pid,measurement_generation,bucket from hourly where bucket<date_trunc('hour', now()-$1*interval '1 day') order by bucket limit $2) batch where (h.pid,h.measurement_generation,h.bucket)=(batch.pid,batch.measurement_generation,batch.bucket)",
+      [aggregateDays, retentionBatchSize],
+    ));
+  }
+  const batches = await Promise.all(raw);
+  return { more: batches.some((batch) => batch.rowCount === retentionBatchSize) };
 }
 export async function tick() {
   const row = (
-      await pool.query("update settings set heartbeat=now() returning config")
+      await pool.query("select config from settings where id=1")
     ).rows[0],
-    s = settings.parse(row.config);
+    s = settings.parse(row?.config ?? null);
   if (s.monitor)
     await pool.query(
-      `insert into jobs(kind,pid) select 'Monitor',p.id from proxies p where enabled and monitor and due<=now() and not exists(select 1 from jobs j where j.pid=p.id and state in ('queued','running')) order by due limit 1000 on conflict do nothing`,
+      `insert into jobs(kind,pid) select 'Monitor',p.id from proxies p where archived_at is null and enabled and monitor and due<=now() and not exists(select 1 from jobs j where j.pid=p.id and state in ('queued','running')) order by due limit 1000 on conflict do nothing`,
     );
   await pool.query("delete from sessions where expires<now()");
   await pool.query("delete from limits where expires<now()");
-  if (s.retentionDays > 0 && Date.now() - lastPrune > 3600000) {
-    lastPrune = Date.now();
-    await pruneRetention(s.retentionDays);
+  await pool.query("delete from cleanup_plans where expires<now()");
+  if ((s.retentionDays > 0 || s.aggregateRetentionDays > 0) && Date.now() >= nextPrune) {
+    const { more } = await pruneRetention(s.retentionDays, s.aggregateRetentionDays);
+    nextPrune = Date.now() + (more ? 60_000 : 3_600_000);
   }
+  await pool.query("update settings set heartbeat=now() where id=1");
   return { s };
 }
 export async function claim() {
@@ -73,11 +84,16 @@ const finish = (c: DB, j: Job, state: string, summary: unknown) =>
     [j.id, j.lease, state, summary],
   );
 async function ingest(j: Job, signal: AbortSignal) {
-  const { raw, gid } = open<{ raw: string; gid: string | null }>(
+  const { raw, gid, formatVersion } = open<{
+      raw: string;
+      gid: string | null;
+      formatVersion?: number;
+    }>(
       j.payload,
       j.id,
     ),
-    rows = parseRows(raw),
+    // An import interrupted during an upgrade must resume at its original row offset.
+    rows = parseRows(raw, !formatVersion && !!j.summary?.processed),
     m = j.summary || {
       total: rows.length,
       processed: 0,
@@ -90,13 +106,38 @@ async function ingest(j: Job, signal: AbortSignal) {
     signal.throwIfAborted();
     const active = await tx(async (c) => {
       if (!(await lock(c, j))) return false;
+      if (gid && !(await c.query("select id from groups where id=$1 for key share", [gid])).rowCount)
+        throw new Problem("Import target group no longer exists. Choose another group and retry.");
+      const issues: ImportIssue[] = [];
+      const imported: string[] = [];
       for (const row of rows.slice(m.processed, m.processed + 150)) {
-        if (!row.p) m.invalid++;
-        else if (await save(c, { ...row.p, gid }, undefined, undefined, true))
-          m.imported++;
-        else m.duplicates++;
+        if (!row.p) {
+          m.invalid++;
+          issues.push({ row: row.row, status: "invalid", reason: row.error });
+        } else {
+          const pid = await save(c, { ...row.p, gid }, undefined, undefined, true);
+          if (pid) {
+            imported.push(pid);
+            m.imported++;
+          } else {
+            m.duplicates++;
+            issues.push({ row: row.row, status: "duplicate", reason: "Endpoint already exists" });
+          }
+        }
         m.processed++;
       }
+      // Jobs from before this migration may already have committed untracked rows.
+      if (formatVersion && imported.length)
+        await c.query(
+          "insert into import_members(jid,pid) select $1,pid from unnest($2::uuid[]) p(pid)",
+          [j.id, imported],
+        );
+      if (issues.length)
+        await c.query(
+          `insert into import_issues(jid,row_number,status,reason)
+            select $1,* from unnest($2::int[],$3::text[],$4::text[])`,
+          [j.id, issues.map((r) => r.row), issues.map((r) => r.status), issues.map((r) => r.reason)],
+        );
       m.skipped = m.invalid + m.duplicates;
       if (m.processed === m.total) {
         await finish(c, j, "done", m);
@@ -142,7 +183,7 @@ export async function runJob(j: Job, controller = new AbortController()) {
     // A job submitted immediately after Settings is saved must see the change.
     const p = (
       await pool.query(
-        "select p.*,s.config,s.secret as provider_key from proxies p join jobs j on j.pid=p.id cross join settings s where p.id=$1 and j.id=$2 and j.lease=$3 and j.state='running'",
+        "select p.*,s.config,s.secret as provider_key,s.geo_revision from proxies p join jobs j on j.pid=p.id cross join settings s where p.id=$1 and j.id=$2 and j.lease=$3 and j.state='running'",
         [j.pid, j.id, j.lease],
       )
     ).rows[0];
@@ -150,6 +191,7 @@ export async function runJob(j: Job, controller = new AbortController()) {
     const s = settings.parse(p.config);
     if (
       !p.enabled ||
+      p.archived_at ||
       (j.kind === "Monitor" &&
         (!p.monitor ||
           !p.due ||
@@ -163,15 +205,15 @@ export async function runJob(j: Job, controller = new AbortController()) {
       s.provider !== "off" && p.provider_key
         ? open<string>(p.provider_key, "provider")
         : "";
-    let r = await probe(s, key, signal, p);
+    let r = await probe(s, key, signal, p, undefined, undefined, p.geo_revision);
     for (let i = 0; !r.ok && i < s.retries; i++) {
       await sleep(500 * 2 ** i, undefined, { signal });
-      r = await probe(s, key, signal, p);
+      r = await probe(s, key, signal, p, undefined, undefined, p.geo_revision);
     }
     signal.throwIfAborted();
     await tx(async (c) => {
       if (!(await lock(c, j))) return;
-      const saved = await record(c, p.id, p.revision, r, s);
+      const saved = await record(c, p.id, p.revision, r, s, p.geo_revision);
       await finish(
         c,
         j,

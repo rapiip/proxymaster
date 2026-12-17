@@ -157,31 +157,35 @@ test("selection strategies, stickiness and empty pools", () => {
 test("reliability classification, settings guardrails and parameterized tier filters", () => {
   const s = settings.parse({});
   assert.equal(
-    classify({ enabled: true, status: "Healthy", checks: 5, uptime: 100 }, s),
+    classify({ enabled: true, status: "Healthy", checks: 5, uptime: 100, fresh: true }, s),
     "Verified",
   );
   assert.equal(
-    classify({ enabled: true, status: "Healthy", checks: 4, uptime: 100 }, s),
+    classify({ enabled: true, status: "Healthy", checks: 4, uptime: 100, fresh: true }, s),
     "Collecting",
   );
   assert.equal(
-    classify({ enabled: true, status: "Offline", checks: 2, uptime: 0 }, s),
+    classify({ enabled: true, status: "Offline", checks: 2, uptime: 0, fresh: false }, s),
     "Unreliable",
   );
   assert.equal(
-    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 62.5 }, s),
+    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 62.5, fresh: true }, s),
     "Unreliable",
   );
   assert.equal(
-    classify({ enabled: true, status: "Unstable", checks: 8, uptime: 100 }, s),
+    classify({ enabled: true, status: "Unstable", checks: 8, uptime: 100, fresh: true }, s),
     "Watch",
   );
   assert.equal(
-    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 87.5 }, s),
+    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 87.5, fresh: true }, s),
     "Watch",
   );
   assert.equal(
-    classify({ enabled: false, status: "Healthy", checks: 8, uptime: 100 }, s),
+    classify({ enabled: false, status: "Healthy", checks: 8, uptime: 100, fresh: true }, s),
+    "Watch",
+  );
+  assert.equal(
+    classify({ enabled: true, status: "Healthy", checks: 8, uptime: 100, fresh: false }, s),
     "Watch",
   );
   assert.equal(s.retentionDays, 30);
@@ -193,5 +197,5 @@ test("reliability classification, settings guardrails and parameterized tier fil
   const f = where({ reliability: "Verified", minUptime: 95, minChecks: 5 }, s);
   assert.ok(f.sql.includes("uptime>=$"));
   assert.ok(f.sql.includes("checks>=$"));
-  assert.deepEqual(f.values, [95, 5, 5, 95, 70, "Verified"]);
+  assert.deepEqual(f.values, [95, 5, 5, 95, 70, 5, "Verified"]);
 });

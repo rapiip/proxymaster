@@ -1,10 +1,11 @@
 export const dynamic = "force-dynamic";
 import "@fontsource-variable/inter";
 import { headers } from "next/headers";
+import { productName } from "../lib/brand";
 import "./style.css";
 
 export const metadata = {
-  title: "My Proxy Manager",
+  title: productName,
   description: "Private proxy inventory and monitoring",
 };
 

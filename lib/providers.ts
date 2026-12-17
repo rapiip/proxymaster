@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { check } from "./db";
+import { canonicalIp } from "./ip";
 const text = z.union([z.string(), z.number()]).optional().nullable();
 const common = z.object({
   ip: z.string(),
@@ -36,8 +37,13 @@ export function normalize(
   key: string,
 ) {
   const r = common.safeParse(input);
+  const expected = canonicalIp(ip);
   check(
-    r.success && r.data.success !== false && !r.data.error && r.data.ip === ip,
+    expected &&
+      r.success &&
+      r.data.success !== false &&
+      !r.data.error &&
+      canonicalIp(r.data.ip) === expected,
     "IP provider returned no matching result",
   );
   const v = r.data,

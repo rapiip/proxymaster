@@ -21,6 +21,7 @@
     "backup": "node scripts/backup.mjs backup",
     "restore": "node scripts/backup.mjs restore",
     "integration": "tsx --test tests/integration.ts",
+    "benchmark": "tsx tests/performance.ts",
     "test:live": "tsx tests/live.ts"
   },
   "dependencies": {

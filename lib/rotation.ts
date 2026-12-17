@@ -1,6 +1,7 @@
 import { randomInt } from "node:crypto";
 import { tx, check, log } from "./db";
 import { id, profile, settings, type Profile, type Settings } from "./schema";
+import { maxAgeMinutesSql, reliabilityParams, reliabilitySql } from "./reliability";
 type Candidate = {
   id: string;
   name: string;
@@ -56,7 +57,7 @@ export async function rotation(
           check(
             (
               await c.query(
-                "select id from proxies where id=$1 and ($2::uuid is null or gid=$2)",
+                "select id from proxies where id=$1 and archived_at is null and ($2::uuid is null or gid=$2)",
                 [normalized.primary, normalized.gid],
               )
             ).rowCount,
@@ -83,22 +84,49 @@ export async function rotation(
     ).rows[0];
     check(r, "Profile missing");
     const p = profile.parse(r.config);
-    const candidates: Candidate[] = (
+    const maxAge = `least(${maxAgeMinutesSql("$10", "i.")},nullif($6::int,0))`;
+    const { candidates, excluded }: { candidates: Candidate[]; excluded: Record<string, number> } = (
       await c.query(
-        `select id,name,weight,latency,host,port,protocol from inventory where enabled and (gid=$1 or $1::uuid is null) and (status='Healthy' or ($2 and not $5 and status='Unstable')) and failures<=$3 and (failed is null or failed<=now()-$4*interval '1 second') and (not $5 or (checks>=$6 and uptime>=$7)) order by created,id`,
+        `with pool as (
+          select i.id,i.name,i.weight,i.latency,i.host,i.port,i.protocol,i.created,i.success,i.tested,
+            case
+              when not i.enabled then 'disabled'
+              when i.tested is null then 'untested'
+              when i.tested<statement_timestamp()-${maxAge}*interval '1 minute'
+                or ($5 and i.success<statement_timestamp()-${maxAge}*interval '1 minute') then 'stale'
+              when not (i.status='Healthy' or ($2 and not $5 and i.status='Unstable')) then 'health'
+              when i.failures>$3 then 'failures'
+              when i.failed>now()-$4*interval '1 second' then 'cooldown'
+              when $5 and ${reliabilitySql(6, "i.")}<>'Verified' then 'reliability'
+            end as exclusion
+          from inventory i where i.archived_at is null and (i.gid=$1 or $1::uuid is null)
+        )
+        select coalesce((select jsonb_agg(to_jsonb(p)-'exclusion'-'created' order by created,id)
+          from pool p where exclusion is null),'[]'::jsonb) candidates,
+          coalesce((select jsonb_object_agg(exclusion,n) from
+            (select exclusion,count(*)::int n from pool where exclusion is not null group by exclusion) x),'{}'::jsonb) excluded`,
         [
           p.gid,
           p.unstable,
           p.max,
           p.cooldown,
           p.reliable,
-          s.reliableChecks,
-          s.reliableUptime,
+          p.maxAgeMinutes,
+          ...reliabilityParams(s),
         ],
       )
-    ).rows;
+    ).rows[0];
     const preview = b.preview === true,
       choices: Candidate[] = [];
+    if (!candidates.length) {
+      if (preview) return { choices, backups: [], eligible: 0, excluded };
+      check(
+        false,
+        Object.keys(excluded).length === 1 && excluded.stale
+          ? "No eligible proxies. Run fresh checks for this pool."
+          : "No eligible proxies. Preview the pool to see why candidates were excluded.",
+      );
+    }
     let sticky = b.release ? null : r.sticky;
     for (let i = 0; i < (preview ? 5 : 1); i++) {
       const x = choose(candidates, p, r.cursor + i, sticky);
@@ -120,6 +148,6 @@ export async function rotation(
       );
       await log(c, "Proxy selected", p.name, choices[0].id);
     }
-    return { choices, backups, eligible: candidates.length };
+    return { choices, backups, eligible: candidates.length, excluded };
   });
 }

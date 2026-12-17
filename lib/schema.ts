@@ -1,5 +1,7 @@
 import { z } from "zod";
 import { isIP } from "node:net";
+import { productName } from "./brand";
+import { canonicalHost } from "./ip";
 export const protocols = [
     "http",
     "https",
@@ -16,7 +18,7 @@ export const protocols = [
     "Static",
     "Rotating",
   ] as const;
-const str = z.string().trim().max(150),
+const str = z.string().trim().max(150).regex(/^[^\x00]*$/, "Cannot contain a null character"),
   num = (min: number, max: number) => z.coerce.number().int().min(min).max(max);
 export const id = z.uuid(),
   ids = z.array(id).max(50000),
@@ -33,7 +35,8 @@ export const address = z
         s,
       ),
     "Invalid hostname or IP",
-  );
+  )
+  .transform(canonicalHost);
 export const bulk = z
   .object({
     gid: id.nullable(),
@@ -47,7 +50,7 @@ export const bulk = z
     city: str,
     isp: str,
     asn: str,
-    notes: z.string().max(4000),
+    notes: z.string().max(4000).regex(/^[^\x00]*$/, "Cannot contain a null character"),
     tags: z.array(name).max(64),
     weight: num(1, 10000),
     enabled: z.boolean(),
@@ -69,6 +72,7 @@ export const proxy = bulk
     password: secret.optional(),
     clear: z.boolean().optional(),
   })
+  .refine((p) => !(p.clear && p.username), "Remove credentials or supply replacements, not both")
   .refine((p) => !p.password || p.username, "A password requires a username")
   .refine(
     (p) => !p.protocol.startsWith("socks4") || !p.password,
@@ -76,7 +80,7 @@ export const proxy = bulk
   );
 export type ProxyInput = z.infer<typeof proxy>;
 export const settings = z.object({
-  app: name.default("My Proxy Manager"),
+  app: name.default(productName),
   timezone: name
     .refine((v) => {
       try {
@@ -100,6 +104,7 @@ export const settings = z.object({
   slow: num(1, 60000).default(1500),
   recover: z.boolean().default(true),
   retentionDays: num(0, 3650).default(30),
+  aggregateRetentionDays: num(0, 3650).default(0),
   hours: num(1, 168).default(12),
   reliableUptime: num(50, 100).default(95),
   reliableChecks: num(1, 1000).default(5),
@@ -124,6 +129,7 @@ export const profile = z.object({
   unstable: z.boolean(),
   reliable: z.boolean().default(false),
   max: num(0, 100),
+  maxAgeMinutes: num(0, 129600).default(0),
   cooldown: num(0, 86400),
   retries: num(0, 20),
   sticky: z.boolean(),

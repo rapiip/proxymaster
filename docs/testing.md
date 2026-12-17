@@ -1,6 +1,26 @@
 # Laporan pengujian
 
-Pengujian dilakukan pada 10–11 Desember 2026 di Windows 11 x64, Node 24.24.0, PostgreSQL 17 dan Microsoft Edge headless. Docker Engine dan Compose dijalankan pada Linux di WSL 2 sementara. Pengujian database dan browser membuat database terpisah bernama acak, lalu menghapus database uji itu sendiri. Tidak ada proxy contoh yang dimasukkan ke inventaris pengguna.
+Pengujian dilakukan pada Windows 11 x64, Node 24.24.0, PostgreSQL 17 dan peramban headless. Docker Engine dan Compose pernah dijalankan pada Linux di WSL 2 sementara. Pengujian database dan browser membuat database terpisah bernama acak, lalu menghapus database uji itu sendiri. Proxy contoh hanya ditempatkan dalam inventaris sintetis.
+
+## Verifikasi tindak lanjut audit 17 Desember
+
+Pengujian final mencakup migrasi 001–011, arsip dan pemulihan Cleanup, penolakan cakupan kosong, perubahan status selama konfirmasi, migrasi generasi pengukuran, reliabilitas data baru, pemilihan rotasi dengan batas usia, pemindahan grup, filter massal, laporan impor, normalisasi IPv6, perbandingan IP, sesi pemeriksaan, kotak masuk insiden, retensi, verifikasi backup, dan cakupan shared view. Lint, typecheck, build produksi, 29/29 unit dan transport, 37/37 integrasi PostgreSQL, serta E2E Chromium dan Firefox lulus. Firefox memakai akun database runtime terbatas. `npm audit --omit=dev` melaporkan 0 kerentanan yang diketahui. Skenario browser menguji halaman 320, 390, 720 dan 1440 CSS px, dua tema, bahasa Indonesia, navigasi keyboard, ukuran target checkbox dan perbandingan warna. Lebar 720 px juga merepresentasikan viewport CSS yang tersisa saat halaman 1440 px diperbesar 200 persen.
+
+Docker Engine tidak tersedia secara lokal pada sesi revisi ini. Workflow CI telah ditambah dengan smoke test Compose pada klaster dan volume sekali pakai. Pemeriksaan runtime role, migrasi, readiness, web dan worker dijalankan secara lokal melalui PostgreSQL dan proses Node.
+
+Benchmark pada 10.000 proxy sintetis dan 1.120.000 ringkasan per jam dalam rentang 14 hari memakai satu pemanasan dan 12 pengulangan untuk setiap metrik aplikasi. Migrasi 011 menambahkan ringkasan per proxy dan generasi yang dipelihara secara transaksional oleh trigger. Dataset dan prosedur benchmark sama untuk kedua putaran.
+
+| Pemeriksaan | Sebelum migrasi 011 | Sesudah migrasi 011 |
+|---|---:|---:|
+| Sistem penuh, median | 5.257 ms | 48 ms |
+| Sistem penuh, p95 | 5.932 ms | 68 ms |
+| Polling ringan, median | 3 ms | 3 ms |
+| Polling ringan, p95 | 12 ms | 3 ms |
+| Overview, median | 3.418 ms | 773 ms |
+| Overview, p95 | 6.453 ms | 3.998 ms |
+| Kueri grup representatif, EXPLAIN ANALYZE | 9.090,6 ms | 27,9 ms |
+
+Angka berasal dari fixture lokal tanpa trafik proxy produksi. Retensi, beban browser, pekerjaan dan event yang bertambah, serta kapasitas host akan memengaruhi performa instalasi sebenarnya. Pengujian migrasi memverifikasi bahwa ringkasan sama dengan agregasi hourly sebelum dan setelah migrasi, perubahan volume sampel, rollback, retensi, penghapusan dan pemeriksaan paralel.
 
 ## Verifikasi perubahan 11 Desember
 
@@ -19,7 +39,7 @@ $env:OPENSSL = 'C:/Program Files/Git/usr/bin/openssl.exe'
 $env:OPENSSL_CONF = 'C:/Program Files/Git/mingw64/etc/ssl/openssl.cnf'
 ```
 
-Untuk integration dan e2e, gunakan TEST_DATABASE_URL atau DATABASE_URL akun PostgreSQL yang boleh membuat database uji. Jangan arahkan ke database publik. Pada instalasi portabel ikuti pengaturan Path dan DATABASE_URL di panduan instalasi. Pastikan port 34891 kosong. E2E memakai Edge pada Windows. Di Linux pasang browser dengan `npx playwright install --with-deps chromium`. BROWSER_CHANNEL dapat memilih kanal lain.
+Untuk integration dan e2e, gunakan TEST_DATABASE_URL atau DATABASE_URL akun PostgreSQL yang boleh membuat database uji. Jangan arahkan ke database publik. Pada instalasi portabel ikuti pengaturan Path dan DATABASE_URL di panduan instalasi. Pastikan port 34891 kosong. E2E memakai Edge pada Windows. Di Linux pasang browser dengan `npx playwright install --with-deps chromium firefox`. BROWSER_CHANNEL dapat memilih kanal Chromium lain. BROWSER_ENGINE dapat diisi `firefox` atau `webkit` setelah browser terpasang. Untuk klaster PostgreSQL yang dibuat khusus pengujian dan dapat dibuang, set TEST_DISPOSABLE_CLUSTER=yes serta TEST_DATABASE_URL untuk menguji pemberian izin akun runtime. Tambahkan TEST_RUNTIME_ACCOUNT=yes pada E2E untuk menjalankan web dan worker sebagai manager_app. Pengujian ini mengganti kata sandi role runtime pada klaster uji, sehingga kedua opsi tersebut hanya untuk klaster sekali pakai.
 
 ```sh
 npm run typecheck
@@ -28,6 +48,7 @@ npm test
 npm run integration
 npm run build
 npm run e2e
+npm run benchmark
 npm audit --omit=dev
 ```
 

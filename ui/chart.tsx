@@ -19,11 +19,9 @@ type TooltipPayloadItem = {
 function ChartTooltip({
   active,
   payload,
-  label,
 }: {
   active?: boolean;
   payload?: readonly TooltipPayloadItem[];
-  label?: string | number;
 }) {
   const { date, t } = useApp();
   if (!active || !payload?.length) return null;
@@ -37,7 +35,7 @@ function ChartTooltip({
       : null);
   return (
     <div className="chart-tooltip">
-      <div className="chart-tooltip-time">{date(label)}</div>
+      <div className="chart-tooltip-time">{date(point?.at)}</div>
       <div className="chart-tooltip-row">
         <span>{t("Latency")}</span>
         <strong className="mono">{ms(latency)}</strong>
@@ -53,6 +51,7 @@ function ChartTooltip({
 export default function Trend({ data }: { data: Point[] }) {
   const { sys, t } = useApp();
   const gradId = useId();
+  const plotted = data.map((point) => ({ ...point, time: Date.parse(point.at) }));
   const maxLat = data.reduce(
     (acc, x) => (x.latency != null && x.latency > acc ? x.latency : acc),
     0,
@@ -64,7 +63,7 @@ export default function Trend({ data }: { data: Point[] }) {
     <div className="chart">
       <ResponsiveContainer width="100%" height="100%">
         <AreaChart
-          data={data}
+          data={plotted}
           margin={{ top: 12, right: 14, left: 0, bottom: 0 }}
         >
           <defs>
@@ -80,7 +79,10 @@ export default function Trend({ data }: { data: Point[] }) {
           />
           <XAxis
             tick={{ fill: "var(--muted)" }}
-            dataKey="at"
+            dataKey="time"
+            type="number"
+            scale="time"
+            domain={["dataMin", "dataMax"]}
             tickFormatter={(x) =>
               new Date(x).toLocaleString(sys.settings.language, {
                 timeZone: sys.settings.timezone,
@@ -119,7 +121,8 @@ export default function Trend({ data }: { data: Point[] }) {
             dataKey="latency"
             name={t("Latency")}
             unit=" ms"
-            type="monotone"
+            type="linear"
+            connectNulls={false}
             stroke="var(--accent)"
             strokeWidth={2.25}
             fill={`url(#${gradId})`}

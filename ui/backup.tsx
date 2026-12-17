@@ -5,10 +5,17 @@ import { api, useApp, Panel, Status, PasswordField } from "./common";
 const recoveryCommands =
   "npm run backup -- ./manager.dump\nnpm run restore -- ./manager.dump";
 
+type RestoreReview = {
+  format: number;
+  backup: { groups: number; proxies: number; profiles: number };
+  current: { groups: number; proxies: number; profiles: number; pending: number };
+};
+
 export function Backups() {
   const { sys, date, run, copyText, t } = useApp(),
     [password, pw] = useState(""),
     [file, set] = useState<File>(),
+    [review, setReview] = useState<{ content: string; impact: RestoreReview }>(),
     [confirmText, type] = useState(""),
     [busy, setBusy] = useState("");
 
@@ -35,7 +42,7 @@ export function Backups() {
       <div className="row action-gap">
         <button
           type="button"
-          disabled={!password || busy === "download"}
+          disabled={!password || !!busy}
           onClick={async () => {
             setBusy("download");
             await run(async () => {
@@ -79,35 +86,67 @@ export function Backups() {
             type="file"
             aria-label={t("Configuration backup file (.mpm)")}
             accept=".mpm"
-            onChange={(e) => set(e.target.files?.[0])}
+            disabled={!!busy}
+            onChange={(e) => {
+              set(e.target.files?.[0]);
+              setReview(undefined);
+              type("");
+            }}
           />
         </label>
+        <div className="row action-gap">
+          <button type="button" disabled={!file || !password || !!busy} onClick={async () => {
+            if (!file) return;
+            setBusy("verify");
+            setReview(undefined);
+            type("");
+            await run(async () => {
+              if (file.size > 8_000_000) throw Error(t("Choose a configuration backup up to 8 MB"));
+              const content = await file.text();
+              const impact = await api<RestoreReview>("restore-preview", { password, content });
+              setReview({ impact, content });
+            });
+            setBusy("");
+          }}>{t(busy === "verify" ? "Verifying backup…" : "Verify backup")}</button>
+        </div>
+        {review && (
+          <div className="stack">
+            <p role="status">{t("Backup format {n} verified", { n: review.impact.format })}</p>
+            <div className="scroll"><table>
+              <thead><tr><th scope="col">{t("Data")}</th><th scope="col">{t("Current")}</th><th scope="col">{t("In backup")}</th></tr></thead>
+              <tbody>{([["groups", "Proxy Groups"], ["proxies", "Proxies"], ["profiles", "Rotation profiles"]] as const).map(([name, label]) => (
+                <tr key={name}><th scope="row">{t(label)}</th><td>{review.impact.current[name]}</td><td>{review.impact.backup[name]}</td></tr>
+              ))}</tbody>
+            </table></div>
+            {review.impact.current.pending > 0 && <p>{t("{n} jobs are still active. Pause monitoring, wait for or cancel the jobs, then verify again.", { n: review.impact.current.pending })}</p>}
+          </div>
+        )}
         <label>
           {t("Type RESTORE to confirm")}
           <input
             value={confirmText}
             onChange={(e) => type(e.target.value)}
             placeholder="RESTORE"
+            disabled={!review || !!busy}
           />
         </label>
         <div className="row action-gap">
           <button
             type="button"
-            className="danger"
+            className="danger-solid"
             disabled={
-              !file || !password || confirmText !== "RESTORE" || busy === "restore"
+              !review || review.impact.current.pending > 0 || !password || confirmText !== "RESTORE" || !!busy
             }
             onClick={async () => {
+              if (!review) return;
               setBusy("restore");
               await run(async () => {
-                if (!file || file.size > 8000000)
-                  throw Error(t("Choose a configuration backup up to 8 MB"));
                 await api("restore", {
                   password,
                   confirm: confirmText,
-                  content: await file.text(),
+                  content: review.content,
                 });
-                location.reload();
+                window.dispatchEvent(new Event("signedout"));
               });
               setBusy("");
             }}

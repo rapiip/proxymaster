@@ -40,20 +40,44 @@ export function Graph({
   data: Point[];
   linkToTester?: boolean;
 }) {
-  const { t } = useApp();
-  return data.some((x) => x.latency != null) ? (
-    <Trend data={data} />
-  ) : (
-    <div className="plot">
-      <Radio size={28} aria-hidden="true" />
-      <b>{t("No latency samples")}</b>
-      <small>{t("Run a successful check to see connection times here.")}</small>
-      {linkToTester && (
-        <button type="button" onClick={() => go(4)}>
-          {t("Open tester")} <ArrowUpRight size={14} aria-hidden="true" />
-        </button>
+  const { date, t } = useApp();
+  const checks = data.reduce((total, point) => total + Number(point.checks), 0);
+  const missing = data.filter((point) => Number(point.checks) === 0).length;
+  return (
+    <>
+      {data.some((point) => point.latency != null) ? (
+        <Trend data={data} />
+      ) : (
+        <div className="plot">
+          <Radio size={28} aria-hidden="true" />
+          <b>{t(checks ? "No successful latency samples" : "No checks in this period")}</b>
+          <small>{t("Run a successful check to see connection times here.")}</small>
+          {linkToTester && (
+            <button type="button" onClick={() => go(4)}>
+              {t("Open tester")} <ArrowUpRight size={14} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       )}
-    </div>
+      {checks > 0 && (
+        <details className="chart-data">
+          <summary>{t("View chart data · {n} checks, {missing} empty intervals", { n: checks, missing })}</summary>
+          <div className="scroll">
+            <table>
+              <thead><tr><th scope="col">{t("Time")}</th><th scope="col">{t("Checks")}</th><th scope="col">{t("Passed")}</th><th scope="col">{t("Average latency")}</th></tr></thead>
+              <tbody>{data.map((point) => (
+                <tr key={point.at}>
+                  <th scope="row">{date(point.at)}</th>
+                  <td>{point.checks}</td>
+                  <td>{point.passed ?? "—"}</td>
+                  <td>{point.latency == null ? t(Number(point.checks) ? "No successful latency samples" : "No checks") : ms(point.latency)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        </details>
+      )}
+    </>
   );
 }
 
@@ -163,11 +187,7 @@ export function Overview(heading: { title: string; description: string }) {
               Activity,
               "Average uptime",
               pct(s.uptime),
-              t("{v} verified, {f} offline, {u} untested", {
-                v: String(s.verified ?? 0),
-                f: String(s.failed ?? 0),
-                u: String(s.unknown ?? 0),
-              }),
+              t("Current endpoints · retained summaries"),
             ],
             [
               Timer,
@@ -175,8 +195,8 @@ export function Overview(heading: { title: string; description: string }) {
               ms(s.latency),
               t(
                 checksCount === 1
-                  ? "{n} recorded check"
-                  : "{n} recorded checks",
+                  ? "{n} check in retained summaries"
+                  : "{n} checks in retained summaries",
                 { n: checksCount },
               ),
             ],
@@ -202,6 +222,21 @@ export function Overview(heading: { title: string; description: string }) {
           </div>
         ))}
       </div>
+      {!empty && (
+        <Panel title="Needs attention">
+          <div className="row ops-triage">
+            <button type="button" onClick={() => openInventoryFilter({ status: "Offline" })}>
+              {t("{n} offline proxies", { n: Number(s.failed ?? 0) })}
+            </button>
+            <button type="button" onClick={() => go(6)}>
+              {t("{n} active jobs", { n: sys.activeJobs })}
+            </button>
+            {!sys.online && <Status v="Worker offline" />}
+            {sys.oldestActiveJob && <small>{t("Oldest active job · {at}", { at: date(sys.oldestActiveJob) })}</small>}
+            <small>{t("Last check · {at}", { at: date(s.tested) })}</small>
+          </div>
+        </Panel>
+      )}
       <div className="dashboard">
         {!empty && (
           <>
@@ -403,7 +438,7 @@ export function Overview(heading: { title: string; description: string }) {
             <article key={x.id}>
               <div>
                 <div className="row">
-                  <b>{x.event}</b>
+                  <b>{t(x.event)}</b>
                   {x.result !== "OK" && <Status v={x.result} />}
                 </div>
                 <small>

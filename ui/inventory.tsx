@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   useReactTable,
   getCoreRowModel,
@@ -24,9 +24,11 @@ import {
   Trash2,
   X,
   ArrowUpRight,
+  Archive,
 } from "lucide-react";
 import {
   api,
+  Button,
   useApp,
   useData,
   Panel,
@@ -59,6 +61,23 @@ import {
   type Choice,
   type RecentCheck,
 } from "./common";
+import {
+  ArchiveModal,
+  CleanupModal,
+  PromoteModal,
+  ReviewSelection,
+} from "./inventory-management";
+import { SavedInventoryViews, useRouteHash } from "./inventory-view-controls";
+import type { StartedRun } from "./check-runs";
+import {
+  inventoryColumns,
+  inventoryDefaultHidden,
+  inventoryScopeHash,
+  inventoryViewFromHash,
+  invalidInventoryShare,
+  type InventoryScope,
+  type InventoryView,
+} from "./inventory-view";
 
 const parseTags = (v: unknown) =>
   String(v || "")
@@ -66,18 +85,7 @@ const parseTags = (v: unknown) =>
     .map((x) => x.trim())
     .filter(Boolean);
 
-const defaultHidden: Record<string, boolean> = {
-  provider: true,
-  kind: true,
-  created: true,
-  enabled: true,
-  ip: true,
-};
-
-const editable = (
-  groups: Choice[],
-  t: (s: string) => string,
-): Field[] => [
+const editable = (groups: Choice[], t: (s: string) => string): Field[] => [
   ["gid", "Primary group", [["", t("Ungrouped")], ...groups]],
   ["provider", "Provider"],
   ["kind", "Proxy type", kinds],
@@ -109,6 +117,7 @@ export function Editor({
   const { sys, refresh, notify, t } = useApp(),
     [v, set] = useState<Data>({
       ...p,
+      ...p?.manual_geo,
       name: copy ? (p?.name || "") + " copy" : p?.name,
       protocol: p?.protocol || "http",
       enabled: p?.enabled ?? true,
@@ -176,7 +185,13 @@ export function Editor({
           set={set}
           fields={[
             ["name", "Name"],
-            ["protocol", "Protocol", protocols, false, { translateOptions: false }],
+            [
+              "protocol",
+              "Protocol",
+              protocols,
+              false,
+              { translateOptions: false },
+            ],
             ["host", "Hostname or IP", "text", true],
             ["port", "Port", "number", true, { min: 1, max: 65535 }],
             ["username", "Username", "text", false, { disabled: clearCreds }],
@@ -207,6 +222,7 @@ export function Editor({
         />
         <details>
           <summary>{t("Location, provider and advanced settings")}</summary>
+          <p className="field-hint">{t("Configured location and network values take precedence over observations in inventory.")}</p>
           <Fields
             value={v}
             set={set}
@@ -279,15 +295,12 @@ export function Detail({ id, close }: { id: string; close: () => void }) {
       stats: Data;
       latest?: Data;
       recent?: RecentCheck[];
+      previous?: RecentCheck[];
     }>("detail", { id }, true);
 
   const item = data?.item;
   return (
-    <Modal
-      title={item?.name || t("Proxy details")}
-      rawTitle
-      close={close}
-    >
+    <Modal title={item?.name || t("Proxy details")} rawTitle close={close}>
       <ErrorBox error={error} />
       {initial && !error && <Skeleton rows={6} height={20} />}
       {item && (
@@ -309,9 +322,20 @@ export function Detail({ id, close }: { id: string; close: () => void }) {
               <Status v={item.status} />
               <Status v={item.reliability || "Collecting"} />
               {!item.enabled && <Status v="Disabled" />}
+              {item.stale && (
+                <span className="inventory-stale">{t("Stale data")}</span>
+              )}
             </div>
           </div>
 
+          {item.max_age_minutes != null && (
+            <p className="inventory-measurement-age">
+              {t("Last successful check {at} · freshness limit {n} min", {
+                at: date(item.success),
+                n: item.max_age_minutes,
+              })}
+            </p>
+          )}
           <div className="kpi-strip detail-kpis">
             <div className="kpi-tile">
               <small>{t("Uptime")}</small>
@@ -319,9 +343,7 @@ export function Detail({ id, close }: { id: string; close: () => void }) {
             </div>
             <div className="kpi-tile">
               <small>{t("Latency")}</small>
-              <strong
-                className={latencyTone(item.latency, sys.settings.slow)}
-              >
+              <strong className={latencyTone(item.latency, sys.settings.slow)}>
                 {ms(item.latency)}
               </strong>
             </div>
@@ -443,14 +465,43 @@ export function Detail({ id, close }: { id: string; close: () => void }) {
               <Facts data={data.latest} />
             </>
           )}
+          {!!data.previous?.length && (
+            <details>
+              <summary>{t("Previous connection history")}</summary>
+              <p>
+                {t(
+                  "These checks belong to past connection settings and do not count toward the current reliability tier.",
+                )}
+              </p>
+              <ul className="inventory-review-list">
+                {data.previous.map((check) => (
+                  <li key={check.id}>
+                    <strong>{date(check.at)}</strong>
+                    <small>
+                      {t(check.ok ? "Succeeded" : "Failed")} ·{" "}
+                      {ms(check.latency)}
+                    </small>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </>
       )}
     </Modal>
   );
 }
 
-function Bulk({ close }: { close: () => void }) {
-  const { sys, refresh, notify, selected, t } = useApp(),
+function Bulk({
+  ids,
+  outside,
+  close,
+}: {
+  ids: string[];
+  outside: number;
+  close: () => void;
+}) {
+  const { sys, refresh, notify, t } = useApp(),
     fields = editable(groupOptions(sys.groups), t),
     [key, choose] = useState("gid"),
     [v, set] = useState<Data>({
@@ -464,7 +515,7 @@ function Bulk({ close }: { close: () => void }) {
     [err, fail] = useState("");
   return (
     <Modal
-      title={t("Edit {n} proxies", { n: selected.length })}
+      title={t("Edit {n} proxies", { n: ids.length })}
       rawTitle
       close={close}
     >
@@ -474,12 +525,15 @@ function Bulk({ close }: { close: () => void }) {
           wait(true);
           fail("");
           try {
-            await api("bulk", {
-              ids: selected,
+            const result = await api<{ affected: number }>("bulk", {
+              ids,
               patch: { [key]: clean(key, v[key] ?? "") },
             });
             refresh();
-            notify(t("Selection updated"), "success");
+            notify(
+              t("{n} selected proxies updated", { n: result.affected }),
+              result.affected ? "success" : "info",
+            );
             close();
           } catch (ex) {
             fail(message(ex));
@@ -488,6 +542,9 @@ function Bulk({ close }: { close: () => void }) {
           }
         }}
       >
+        {outside > 0 && (
+          <p>{t("{n} selected outside this page", { n: outside })}</p>
+        )}
         <Select
           label="Field to replace"
           value={key}
@@ -501,253 +558,45 @@ function Bulk({ close }: { close: () => void }) {
         />
         <ErrorBox error={err} />
         <footer>
-          <button type="button" onClick={close}>
-            {t("Cancel")}
-          </button>
-          <button className="primary" disabled={busy}>
-            {busy && <Loader2 size={15} className="spin" aria-hidden="true" />}
+          <Button onClick={close}>{t("Cancel")}</Button>
+          <Button type="submit" variant="primary" busy={busy}>
             {t("Apply change")}
-          </button>
+          </Button>
         </footer>
       </form>
     </Modal>
   );
 }
 
-function PromoteModal({
-  count,
-  filter,
-  hasFilter,
-  close,
+function InventoryCheckbox({
+  label,
+  checked,
+  mixed,
+  disabled,
+  caption,
+  change,
 }: {
-  count: number;
-  filter: Data;
-  hasFilter: boolean;
-  close: () => void;
+  label: string;
+  checked: boolean;
+  mixed?: boolean;
+  disabled?: boolean;
+  caption?: string;
+  change: (checked: boolean) => void;
 }) {
-  const { sys, refresh, notify, t } = useApp(),
-    existing = sys.groups.find((g) => g.name.toLowerCase() === "verified safe"),
-    [target, setTarget] = useState(existing ? existing.id : "__new__"),
-    [groupName, setGroupName] = useState("Verified Safe"),
-    [scope, setScope] = useState(hasFilter ? "filtered" : "all"),
-    [busy, wait] = useState(false),
-    [err, fail] = useState("");
   return (
-    <Modal title="Save verified proxies" close={close}>
-      <p>
-        {t(
-          "Criteria: Healthy, Uptime ≥ {u}%, ≥ {c} checks. Qualifying proxies ({count}) will be saved into the selected safe group for easy export and rotation.",
-          {
-            u: sys.settings.reliableUptime,
-            c: sys.settings.reliableChecks,
-            count,
-          },
-        )}
-      </p>
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          wait(true);
-          fail("");
-          try {
-            const payload: Data =
-              target === "__new__"
-                ? { name: groupName.trim() }
-                : { gid: target };
-            if (scope === "filtered") payload.filter = filter;
-            const r = await api<{
-              gid: string;
-              name: string;
-              moved: number;
-              total: number;
-            }>("promote", payload);
-            refresh();
-            notify(
-              r.moved > 0
-                ? t("{moved} moved · {total} verified saved in {name}", {
-                    moved: r.moved,
-                    total: r.total,
-                    name: r.name,
-                  })
-                : t("All {total} verified proxies are already in {name}", {
-                    total: r.total,
-                    name: r.name,
-                  }),
-              "success",
-            );
-            close();
-          } catch (ex) {
-            fail(message(ex));
-          } finally {
-            wait(false);
-          }
+    <label className="inventory-checkbox">
+      <input
+        type="checkbox"
+        ref={(input) => {
+          if (input) input.indeterminate = Boolean(mixed);
         }}
-      >
-        <Select
-          label="Safe group"
-          value={target}
-          options={[
-            ["__new__", "+ " + t("Create new group")],
-            ...groupOptions(sys.groups),
-          ]}
-          set={setTarget}
-        />
-        {target === "__new__" && (
-          <label>
-            {t("New group name")}
-            <input
-              required
-              value={groupName}
-              onChange={(e) => setGroupName(e.target.value)}
-              placeholder="Verified Safe"
-            />
-          </label>
-        )}
-        {hasFilter && (
-          <Select
-            label="Scope of save"
-            value={scope}
-            options={[
-              ["filtered", t("Current filtered view") + " (" + count + ")"],
-              ["all", t("All verified proxies")],
-            ]}
-            set={setScope}
-          />
-        )}
-        <ErrorBox error={err} />
-        <footer>
-          <button type="button" onClick={close}>
-            {t("Cancel")}
-          </button>
-          <button
-            className="primary"
-            disabled={busy || (target === "__new__" && !groupName.trim())}
-          >
-            {busy ? (
-              <Loader2 size={15} className="spin" aria-hidden="true" />
-            ) : (
-              <ShieldCheck size={16} aria-hidden="true" />
-            )}
-            {t("Save to group")}
-          </button>
-        </footer>
-      </form>
-    </Modal>
-  );
-}
-
-function CleanupModal({
-  filter,
-  hasFilter,
-  close,
-}: {
-  filter: Data;
-  hasFilter: boolean;
-  close: () => void;
-}) {
-  const { refresh, notify, t } = useApp(),
-    [mode, setMode] = useState<"disable_unreliable" | "delete_offline">(
-      "disable_unreliable",
-    ),
-    [scope, setScope] = useState(hasFilter ? "filtered" : "all"),
-    [busy, setBusy] = useState(false),
-    [err, fail] = useState("");
-
-  return (
-    <Modal title="Clean up proxies" close={close}>
-      <form
-        onSubmit={async (e) => {
-          e.preventDefault();
-          setBusy(true);
-          fail("");
-          try {
-            const payload: Data = { mode };
-            if (scope === "filtered") payload.filter = filter;
-            const r = await api<{ affected: number }>("cleanup", payload);
-            refresh();
-            notify(
-              r.affected > 0
-                ? t(
-                    mode === "disable_unreliable"
-                      ? "{n} unreliable proxies disabled"
-                      : "{n} offline proxies deleted",
-                    { n: r.affected },
-                  )
-                : t("No matching proxies to clean up"),
-              r.affected > 0 ? "success" : "info",
-            );
-            close();
-          } catch (ex) {
-            fail(message(ex));
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <div className="cleanup-options">
-          <button
-            type="button"
-            className={
-              "cleanup-choice" +
-              (mode === "disable_unreliable" ? " active" : "")
-            }
-            aria-pressed={mode === "disable_unreliable"}
-            onClick={() => setMode("disable_unreliable")}
-          >
-            <b>{t("Disable unreliable proxies")}</b>
-            <small>
-              {t(
-                "Disables all enabled proxies classified as Unreliable. Records and history are kept.",
-              )}
-            </small>
-          </button>
-          <button
-            type="button"
-            className={
-              "cleanup-choice cleanup-danger" +
-              (mode === "delete_offline" ? " active" : "")
-            }
-            aria-pressed={mode === "delete_offline"}
-            onClick={() => setMode("delete_offline")}
-          >
-            <b>{t("Delete offline proxies")}</b>
-            <small>
-              {t(
-                "Permanently removes all proxies with Offline status and their measurement history.",
-              )}
-            </small>
-          </button>
-        </div>
-        {hasFilter && (
-          <Select
-            label="Cleanup scope"
-            value={scope}
-            options={[
-              ["filtered", t("Current filtered view")],
-              ["all", t("All matching proxies")],
-            ]}
-            set={setScope}
-          />
-        )}
-        <ErrorBox error={err} />
-        <footer>
-          <button type="button" onClick={close}>
-            {t("Cancel")}
-          </button>
-          <button
-            className={mode === "delete_offline" ? "danger-solid" : "primary"}
-            disabled={busy}
-          >
-            {busy ? (
-              <Loader2 size={15} className="spin" aria-hidden="true" />
-            ) : (
-              <Sparkles size={15} aria-hidden="true" />
-            )}
-            {t("Run cleanup")}
-          </button>
-        </footer>
-      </form>
-    </Modal>
+        aria-label={label}
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => change(event.target.checked)}
+      />
+      {caption && <span>{caption}</span>}
+    </label>
   );
 }
 
@@ -761,6 +610,7 @@ export function Inventory() {
       view,
       edit,
       run,
+      refresh,
       notify,
       confirmAction,
       copyText,
@@ -779,10 +629,54 @@ export function Inventory() {
     [asc, dir] = useState(false),
     [show, toggle] = useState(""),
     [menu, open] = useState<Item>(),
-    [hidden, hide] = useState<Record<string, boolean>>(defaultHidden),
-    [bulk, change] = useState(false),
+    [hidden, hide] = useState<Record<string, boolean>>(inventoryDefaultHidden),
+    [savedViews, setSavedViews] = useState(false),
+    [appliedView, setAppliedView] = useState<{ name: string; view: InventoryView }>(),
+    [bulk, change] = useState<{ ids: string[]; outside: number }>(),
     [promote, setPromote] = useState(false),
-    [cleanup, setCleanup] = useState(false);
+    [cleanup, setCleanup] = useState(false),
+    [archive, setArchive] = useState(false),
+    [review, setReview] = useState(false),
+    [testing, setTesting] = useState("");
+
+  const hash = useRouteHash();
+  const invalidLink = invalidInventoryShare(hash);
+  useEffect(() => {
+    if (invalidInventoryShare(hash)) return;
+    const shared = inventoryViewFromHash(hash);
+    if (!shared) return;
+    set(shared.filters);
+    setSearch(shared.search);
+    setPage({ search: shared.search, offset: 0 });
+    setSize(shared.size);
+    order(shared.sort);
+    dir(shared.asc);
+    hide(shared.hidden);
+    setAppliedView(undefined);
+  }, [hash, setSearch]);
+
+  const inventoryView = { filters, search, sort, asc, size, hidden };
+  const viewName = appliedView && JSON.stringify(appliedView.view) === JSON.stringify(inventoryView) ? appliedView.name : "";
+  const applyView = (view: InventoryView, name: string) => {
+    set(view.filters);
+    setSearch(view.search);
+    setPage({ search: view.search, offset: 0 });
+    setSize(view.size);
+    order(view.sort);
+    dir(view.asc);
+    hide(view.hidden);
+    setAppliedView({ view, name });
+    setSavedViews(false);
+    toggle("");
+  };
+
+  const transferScope = (destination: "tester" | "export", scope: InventoryScope) => {
+    try {
+      location.hash = inventoryScopeHash(window.sessionStorage, sys.user, destination, scope);
+    } catch {
+      notify(t("The browser could not transfer this inventory scope."), "error");
+    }
+  };
 
   const offset = page.search === search ? page.offset : 0;
   const move = (nextOffset: number) => setPage({ search, offset: nextOffset });
@@ -792,13 +686,20 @@ export function Inventory() {
       ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v)),
       q: search,
     },
-    { data, error, pending, initial } = useData<Page<Item>>(
+    { data, current, error, pending, initial } = useData<Page<Item>>(
       "inventory",
       { filter, offset, size, sort, asc },
       true,
       search ? 220 : 0,
     ),
     items = data?.items || [];
+  const visible = current ? new Set(items.map((item) => item.id)) : undefined;
+  const visibleSelected = visible
+    ? selected.filter((id) => visible.has(id)).length
+    : 0;
+  const outside = selected.length - visibleSelected;
+  const paginatedSelection =
+    visibleSelected > 0 && visibleSelected === items.length;
 
   const toggleIds = (ids: string[], on: boolean) => {
     const changed = new Set(ids);
@@ -809,17 +710,22 @@ export function Inventory() {
     );
   };
 
-  const test = (ids: string[]) =>
-    run(async () => {
-      const r = await api<{ queued: number }>("test", { filter: { ids } });
+  const test = async (ids: string[]) => {
+    if (!ids.length || testing) return;
+    setTesting("selection");
+    await run(async () => {
+      const r = await api<{ queued: number; id: string | null }>("test", { filter: { ids } });
       notify(
         t("{n} checks queued. Disabled and pending proxies are skipped.", {
           n: r.queued,
         }),
-        "success",
+        r.queued ? "success" : "info",
+        r.id ? { label: t("Open check run"), href: `#tester?run=${r.id}` } : undefined,
       );
       open(undefined);
     });
+    setTesting("");
+  };
 
   const remove = async (ids: string[]) => {
     const ok = await confirmAction({
@@ -827,33 +733,33 @@ export function Inventory() {
       body: t("Delete {n} proxies and their measurement history?", {
         n: ids.length,
       }),
-      confirmLabel: t("Delete"),
+      confirmLabel: t(
+        ids.length === 1 ? "Delete 1 proxy" : "Delete {n} proxies",
+        { n: ids.length },
+      ),
       danger: true,
     });
-    if (!ok) return;
-    await run(async () => {
-      await api("bulk", { ids, remove: true });
+    if (!ok) return false;
+    try {
+      const result = await api<{ affected: number }>("bulk", {
+        ids,
+        remove: true,
+      });
       toggleIds(ids, false);
       open(undefined);
-    }, t("Deleted"));
+      refresh();
+      notify(
+        t("{n} proxies deleted", { n: result.affected }),
+        result.affected ? "success" : "info",
+      );
+      return true;
+    } catch (error) {
+      notify(message(error), "error");
+      return false;
+    }
   };
 
-  const fields = [
-    "name",
-    "protocol",
-    "country",
-    "group",
-    "status",
-    "reliability",
-    "uptime",
-    "latency",
-    "tested",
-    "provider",
-    "kind",
-    "created",
-    "enabled",
-    "ip",
-  ];
+  const fields = inventoryColumns;
 
   function cell(p: Item, k: string) {
     switch (k) {
@@ -894,7 +800,14 @@ export function Inventory() {
           </span>
         );
       case "status":
-        return <Status v={p.status} />;
+        return (
+          <span className="inventory-health">
+            <Status v={p.status} />
+            {p.stale && (
+              <span className="inventory-stale">{t("Stale data")}</span>
+            )}
+          </span>
+        );
       case "reliability":
         return <Status v={p.reliability || "Collecting"} />;
       case "uptime":
@@ -917,9 +830,7 @@ export function Inventory() {
       case "protocol":
         return <code className="mono">{p.protocol.toUpperCase()}</code>;
       case "tested":
-        return (
-          <span title={date(p.tested)}>{relativeDate(p.tested)}</span>
-        );
+        return <span title={date(p.tested)}>{relativeDate(p.tested)}</span>;
       case "created":
         return <span title={date(p.created)}>{relativeDate(p.created)}</span>;
       case "enabled":
@@ -933,30 +844,47 @@ export function Inventory() {
     }
   }
 
+  const pickPage = (caption?: string) => (
+    <InventoryCheckbox
+      label={t("Select page")}
+      caption={caption}
+      checked={paginatedSelection}
+      mixed={visibleSelected > 0 && !paginatedSelection}
+      disabled={!current || !items.length}
+      change={(checked) =>
+        toggleIds(
+          items.map((item) => item.id),
+          checked,
+        )
+      }
+    />
+  );
+  const pickItem = (item: Item) => (
+    <InventoryCheckbox
+      label={t("Select {name}", { name: item.name })}
+      checked={picked.has(item.id)}
+      disabled={!current}
+      change={(checked) => toggleIds([item.id], checked)}
+    />
+  );
+  const rowActions = (item: Item) => (
+    <Button
+      size="icon"
+      variant="ghost"
+      className="action-trigger"
+      aria-label={t("Actions for {name}", { name: item.name })}
+      disabled={!current}
+      onClick={() => open(item)}
+    >
+      <Ellipsis size={18} aria-hidden="true" />
+    </Button>
+  );
+
   const columns: ColumnDef<Item>[] = [
     {
       id: "pick",
-      header: () => (
-        <input
-          aria-label={t("Select page")}
-          type="checkbox"
-          checked={!!items.length && items.every((x) => picked.has(x.id))}
-          onChange={(e) =>
-            toggleIds(
-              items.map((x) => x.id),
-              e.target.checked,
-            )
-          }
-        />
-      ),
-      cell: ({ row: { original: p } }) => (
-        <input
-          type="checkbox"
-          aria-label={t("Select {name}", { name: p.name })}
-          checked={picked.has(p.id)}
-          onChange={(e) => toggleIds([p.id], e.target.checked)}
-        />
-      ),
+      header: () => pickPage(),
+      cell: ({ row: { original: p } }) => pickItem(p),
     },
     ...fields.map((k) => ({
       id: k,
@@ -987,16 +915,7 @@ export function Inventory() {
     {
       id: "actions",
       header: "",
-      cell: ({ row: { original: p } }) => (
-        <button
-          type="button"
-          className="action-trigger"
-          aria-label={t("Actions for {name}", { name: p.name })}
-          onClick={() => open(p)}
-        >
-          <Ellipsis size={18} aria-hidden="true" />
-        </button>
-      ),
+      cell: ({ row: { original: p } }) => rowActions(p),
     },
   ];
 
@@ -1018,14 +937,10 @@ export function Inventory() {
   };
 
   const tiers = data?.tiers;
-  const verifiedCount = tiers?.Verified ?? 0;
-  const unreliableCount = tiers?.Unreliable ?? 0;
-  const hasBaseFilter =
-    !!search ||
-    Object.entries(filters).some(([k, v]) => k !== "reliability" && !!v);
+  const hasFilter = !!search || Object.values(filters).some(Boolean);
 
-  const activeFilters = Object.entries(filters).filter(
-    ([k, v]) => k !== "reliability" && Boolean(v),
+  const activeFilters = Object.entries(filters).filter(([, value]) =>
+    Boolean(value),
   );
 
   const filterChipLabel = (k: string, v: string) => {
@@ -1048,37 +963,104 @@ export function Inventory() {
     return `${keyLabel}: ${valLabel}`;
   };
 
+  const testMatching = (className?: string) => (
+    <Button
+      className={className}
+      disabled={!current?.count || !!testing}
+      busy={testing === "matching"}
+      onClick={async () => {
+        if (!current?.count || testing) return;
+        setTesting("matching");
+        await run(async () => {
+          const result = await api<StartedRun>("test", {
+            filter,
+            all: true,
+          });
+          notify(
+            t("{n} matching checks queued", { n: result.queued }),
+            result.queued ? "success" : "info",
+            result.id ? { label: t("Open check run"), href: `#tester?run=${result.id}` } : undefined,
+          );
+        });
+        setTesting("");
+      }}
+    >
+      {current?.count
+        ? t("Test {n} matches", { n: current.count })
+        : t("Test matching")}
+    </Button>
+  );
+
+  if (invalidLink) return (
+    <Panel title="Inventory">
+      <ErrorBox error={t("This shared inventory view has an invalid filter. Open Inventory again to review the default view.")} />
+      <a href="#proxies" onClick={() => applyView({ filters: {}, search: "", sort: "created", asc: false, size: 25, hidden: inventoryDefaultHidden }, "")}>{t("Return to Proxy Manager")}</a>
+    </Panel>
+  );
+
   return (
     <Panel
       title={t("Inventory") + (!data ? "" : " (" + data.count + ")")}
       rawTitle
-      busy={pending && !!data}
+      busy={!current && !!data && !error}
       tools={
-        <div className="row">
-          <button
-            type="button"
-            className="primary"
-            disabled={!verifiedCount}
-            onClick={() => setPromote(true)}
-          >
-            <ShieldCheck size={16} aria-hidden="true" />
-            {t("Save verified")} ({verifiedCount})
-          </button>
-          <button
-            type="button"
-            disabled={!data?.count && !unreliableCount}
-            onClick={() => setCleanup(true)}
-          >
-            <Sparkles size={15} aria-hidden="true" />
-            {t("Cleanup")}
-          </button>
-          <button type="button" onClick={() => go(3)}>
-            {t("Bulk import")}
-          </button>
-        </div>
+        <Button
+          variant="ghost"
+          className="inventory-manage"
+          aria-label={t("Manage inventory")}
+          aria-expanded={show === "manage" || show === "columns"}
+          aria-controls="inventory-management"
+          onClick={() =>
+            toggle(show === "manage" || show === "columns" ? "" : "manage")
+          }
+        >
+          <Ellipsis size={17} aria-hidden="true" />
+          <span>{t("Manage inventory")}</span>
+        </Button>
       }
     >
-      <div className="tiers" role="group" aria-label={t("Reliability tiers")}>
+      {(show === "manage" || show === "columns") && (
+        <div
+          id="inventory-management"
+          className="inset-panel inventory-management"
+        >
+          <Button onClick={() => setSavedViews(true)}>{t("Saved views")}</Button>
+          <Button disabled={!current?.count} onClick={() => transferScope("tester", { mode: "matches", filter, label: viewName || t("Inventory filter") })}>
+            {t("Open matches in Tester")}
+          </Button>
+          <Button disabled={!current?.count} onClick={() => transferScope("export", { mode: "matches", filter, label: viewName || t("Inventory filter") })}>
+            {t("Open matches in Export")}
+          </Button>
+          <Button disabled={!current} onClick={() => setPromote(true)}>
+            <ShieldCheck size={16} aria-hidden="true" />
+            {t("Move verified proxies")}
+          </Button>
+          <Button disabled={!current} onClick={() => setCleanup(true)}>
+            <Sparkles size={16} aria-hidden="true" />
+            {t("Cleanup")}
+          </Button>
+          <Button onClick={() => setArchive(true)}>
+            <Archive size={16} aria-hidden="true" />
+            {t("Archived proxies")}
+          </Button>
+          <Button onClick={() => go(3)}>{t("Bulk import")}</Button>
+          <Button
+            aria-expanded={show === "columns"}
+            aria-controls="inventory-columns"
+            onClick={() => toggle(show === "columns" ? "manage" : "columns")}
+          >
+            <Columns3 size={16} aria-hidden="true" />
+            {t("Desktop columns")}
+          </Button>
+          {testMatching("inventory-mobile-only")}
+        </div>
+      )}
+
+      <div
+        className="tiers inventory-tiers"
+        role="group"
+        aria-label={t("Reliability tiers")}
+      >
         <button
           type="button"
           className={!filters.reliability ? "tier active" : "tier"}
@@ -1105,9 +1087,12 @@ export function Inventory() {
         ))}
       </div>
 
-      <div className="toolbar">
+      {savedViews && <SavedInventoryViews view={inventoryView} apply={(entry) => applyView(entry.view, entry.name)} close={() => setSavedViews(false)} />}
+
+      <div className="toolbar inventory-toolbar">
         <input
           type="search"
+          maxLength={250}
           placeholder={t("Filter proxies…")}
           aria-label={t("Filter proxies")}
           value={search}
@@ -1116,9 +1101,9 @@ export function Inventory() {
             move(0);
           }}
         />
-        <button
-          type="button"
+        <Button
           aria-expanded={show === "filters"}
+          aria-controls="inventory-filters"
           onClick={() => toggle(show === "filters" ? "" : "filters")}
         >
           <SlidersHorizontal size={16} aria-hidden="true" />
@@ -1126,33 +1111,8 @@ export function Inventory() {
           {activeFilters.length > 0 && (
             <span className="btn-badge">{activeFilters.length}</span>
           )}
-        </button>
-        <button
-          type="button"
-          disabled={initial || !!error || !data?.count}
-          onClick={() =>
-            run(async () => {
-              const r = await api<{ queued: number }>("test", {
-                filter,
-                all: true,
-              });
-              notify(
-                t("{n} matching checks queued", { n: r.queued }),
-                "success",
-              );
-            })
-          }
-        >
-          {t("Test matching")}
-        </button>
-        <button
-          type="button"
-          aria-expanded={show === "columns"}
-          onClick={() => toggle(show === "columns" ? "" : "columns")}
-        >
-          <Columns3 size={16} aria-hidden="true" />
-          {t("Columns")}
-        </button>
+        </Button>
+        {testMatching("inventory-desktop-only")}
       </div>
 
       {activeFilters.length > 0 && (
@@ -1172,7 +1132,7 @@ export function Inventory() {
             type="button"
             className="link"
             onClick={() => {
-              set(filters.reliability ? { reliability: filters.reliability } : {});
+              set({});
               move(0);
             }}
           >
@@ -1182,13 +1142,13 @@ export function Inventory() {
       )}
 
       {show === "columns" && (
-        <div className="inset-panel">
+        <div id="inventory-columns" className="inset-panel">
           <div className="inset-head">
-            <b>{t("Columns")}</b>
+            <b>{t("Desktop columns")}</b>
             <button
               type="button"
               className="link"
-              onClick={() => hide(defaultHidden)}
+              onClick={() => hide(inventoryDefaultHidden)}
             >
               {t("Reset defaults")}
             </button>
@@ -1199,6 +1159,7 @@ export function Inventory() {
                 <input
                   type="checkbox"
                   checked={!hidden[k]}
+                  disabled={k === "name"}
                   onChange={() => hide({ ...hidden, [k]: !hidden[k] })}
                 />
                 {t(human(k))}
@@ -1209,7 +1170,7 @@ export function Inventory() {
       )}
 
       {show === "filters" && (
-        <div className="inset-panel">
+        <div id="inventory-filters" className="inset-panel">
           <div className="fields filter-grid">
             {(
               [
@@ -1271,29 +1232,66 @@ export function Inventory() {
 
       {!!selected.length && (
         <div className="selection-bar">
-          <b>{t("{n} selected", { n: selected.length })}</b>
-          <div className="row">
-            <button type="button" onClick={() => test(selected)}>
-              <Play size={14} aria-hidden="true" />
-              {t("Test")}
-            </button>
-            <button type="button" onClick={() => change(true)}>
-              {t("Bulk edit / move")}
-            </button>
-            <button type="button" onClick={() => go(8)}>
-              {t("Export")}
-            </button>
-            <button
-              type="button"
-              className="danger"
-              onClick={() => void remove(selected)}
-            >
-              {t("Delete")}
-            </button>
-            <button type="button" onClick={() => select([])}>
-              {t("Clear")}
-            </button>
+          <div className="selection-summary" role="status">
+            <b>{t("{n} selected", { n: selected.length })}</b>
+            {visible && (
+              <small>
+                {t("{visible} on this page · {outside} elsewhere", {
+                  visible: visibleSelected,
+                  outside,
+                })}
+              </small>
+            )}
           </div>
+          <div className="row selection-actions">
+            <Button
+              variant="primary"
+              disabled={!current || !!testing}
+              busy={testing === "selection"}
+              onClick={() => void test(selected)}
+            >
+              {testing !== "selection" && <Play size={14} aria-hidden="true" />}
+              {t("Test {n} selected", { n: selected.length })}
+            </Button>
+            <Button onClick={() => setReview(true)}>
+              {t("Review selection")}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={t("More selection actions")}
+              aria-expanded={show === "selection"}
+              aria-controls="inventory-selection-actions"
+              onClick={() => toggle(show === "selection" ? "" : "selection")}
+            >
+              <Ellipsis size={17} aria-hidden="true" />
+            </Button>
+          </div>
+          {show === "selection" && (
+            <div
+              id="inventory-selection-actions"
+              className="row selection-options"
+            >
+              <Button
+                disabled={!current}
+                onClick={() => change({ ids: selected, outside })}
+              >
+                {t("Edit selected")}
+              </Button>
+              <Button disabled={!current} onClick={() => transferScope("export", { mode: "selection", filter: { ids: selected }, label: t("Inventory selection") })}>
+                {t("Export selected")}
+              </Button>
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  select([]);
+                  toggle("");
+                }}
+              >
+                {t("Clear selection")}
+              </Button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1301,20 +1299,8 @@ export function Inventory() {
 
       {!!items.length && (
         <div className="inventory-mobile">
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={items.every((p) => picked.has(p.id))}
-              onChange={(e) =>
-                toggleIds(
-                  items.map((p) => p.id),
-                  e.target.checked,
-                )
-              }
-            />
-            {t("Select page")}
-          </label>
-          <div className="row">
+          {pickPage(t("Select page"))}
+          <div className="row inventory-order">
             <select
               aria-label={t("Sort by")}
               value={sort}
@@ -1331,8 +1317,9 @@ export function Inventory() {
                   </option>
                 ))}
             </select>
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="icon"
               aria-label={t(asc ? "Sort descending" : "Sort ascending")}
               onClick={() => {
                 dir(!asc);
@@ -1340,7 +1327,7 @@ export function Inventory() {
               }}
             >
               <span aria-hidden="true">{asc ? "↑" : "↓"}</span>
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -1350,51 +1337,81 @@ export function Inventory() {
           <Skeleton rows={6} height={36} />
         </div>
       ) : (
-        <div
-          className={
-            "scroll inventory-table" + (pending && !!data ? " is-stale" : "")
-          }
-        >
-          <table aria-label={t("Inventory")}>
-            <thead>
-              {table.getHeaderGroups().map((g) => (
-                <tr key={g.id}>
-                  {g.headers.map((h) => (
-                    <th
-                      key={h.id}
-                      scope="col"
-                      data-column={h.column.id}
-                      aria-sort={
-                        sort === h.column.id
-                          ? asc
-                            ? "ascending"
-                            : "descending"
-                          : undefined
-                      }
-                    >
-                      {flexRender(h.column.columnDef.header, h.getContext())}
-                    </th>
-                  ))}
-                </tr>
-              ))}
-            </thead>
-            <tbody>
-              {table.getRowModel().rows.map((r) => (
-                <tr key={r.id}>
-                  {r.getVisibleCells().map((c) => (
-                    <td
-                      key={c.id}
-                      data-column={c.column.id}
-                      data-label={t(human(c.column.id))}
-                    >
-                      {flexRender(c.column.columnDef.cell, c.getContext())}
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        !!items.length && (
+          <div
+            className={
+              "scroll inventory-table" + (pending && !!data ? " is-stale" : "")
+            }
+          >
+            <table aria-label={t("Inventory")}>
+              <thead>
+                {table.getHeaderGroups().map((g) => (
+                  <tr key={g.id}>
+                    {g.headers.map((h) => (
+                      <th
+                        key={h.id}
+                        scope="col"
+                        data-column={h.column.id}
+                        aria-label={
+                          h.column.id === "actions" ? t("Actions") : undefined
+                        }
+                        aria-sort={
+                          sort === h.column.id
+                            ? asc
+                              ? "ascending"
+                              : "descending"
+                            : undefined
+                        }
+                      >
+                        {flexRender(h.column.columnDef.header, h.getContext())}
+                      </th>
+                    ))}
+                  </tr>
+                ))}
+              </thead>
+              <tbody>
+                {table.getRowModel().rows.map((r) => (
+                  <tr key={r.id}>
+                    {r.getVisibleCells().map((c) => (
+                      <td key={c.id} data-column={c.column.id}>
+                        {flexRender(c.column.columnDef.cell, c.getContext())}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )
+      )}
+
+      {!!items.length && (
+        <ul className="inventory-cards" role="list" aria-label={t("Inventory")}>
+          {items.map((item) => (
+            <li
+              key={item.id}
+              className={
+                picked.has(item.id)
+                  ? "inventory-card is-selected"
+                  : "inventory-card"
+              }
+            >
+              <div className="inventory-card-head">
+                {pickItem(item)}
+                {cell(item, "name")}
+                {rowActions(item)}
+              </div>
+              <dl className="inventory-card-facts">
+                {["status", "reliability", "latency", "tested"].map((key) => (
+                  <div key={key}>
+                    <dt>{t(human(key))}</dt>
+                    <dd>{cell(item, key)}</dd>
+                  </div>
+                ))}
+              </dl>
+            </li>
+          ))}
+        </ul>
       )}
 
       {!error && !initial && !items.length && (
@@ -1415,22 +1432,37 @@ export function Inventory() {
         />
       )}
 
-      {bulk && <Bulk close={() => change(false)} />}
+      {bulk && (
+        <Bulk
+          ids={bulk.ids}
+          outside={bulk.outside}
+          close={() => change(undefined)}
+        />
+      )}
+      {review && (
+        <ReviewSelection
+          ids={selected}
+          visible={visible}
+          remove={(id) => toggleIds([id], false)}
+          onDelete={remove}
+          close={() => setReview(false)}
+        />
+      )}
       {promote && (
         <PromoteModal
-          count={verifiedCount}
           filter={filter}
-          hasFilter={hasBaseFilter}
+          hasFilter={hasFilter}
           close={() => setPromote(false)}
         />
       )}
       {cleanup && (
         <CleanupModal
           filter={filter}
-          hasFilter={hasBaseFilter}
+          hasFilter={hasFilter}
           close={() => setCleanup(false)}
         />
       )}
+      {archive && <ArchiveModal close={() => setArchive(false)} />}
       {menu && (
         <Modal title={menu.name} rawTitle close={() => open(undefined)}>
           <div className="action-modal-head">
@@ -1483,7 +1515,7 @@ export function Inventory() {
             </button>
             <button
               type="button"
-              disabled={!menu.enabled}
+              disabled={!menu.enabled || !!testing}
               onClick={() => test([menu.id])}
             >
               <Play size={16} aria-hidden="true" />
@@ -1766,11 +1798,7 @@ export function Groups() {
         {data?.items.map((p) => (
           <article key={p.id} className="assign-row">
             <div>
-              <button
-                type="button"
-                className="link"
-                onClick={() => view(p.id)}
-              >
+              <button type="button" className="link" onClick={() => view(p.id)}>
                 {p.name}
               </button>
               <small className="mono">

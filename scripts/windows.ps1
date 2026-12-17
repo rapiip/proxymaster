@@ -100,7 +100,7 @@ for($i=0;$i -lt 40;$i++){
  Start-Sleep -Milliseconds 500
  if($worker.HasExited){throw "Worker startup failed. See $local\worker.err.log"}
  if($proc.HasExited){throw "Web startup failed. See $local\web.err.log"}
- try{if((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:3000/ -TimeoutSec 2).StatusCode -eq 200){break}}catch{}
+ try{if((Invoke-RestMethod http://127.0.0.1:3000/api/health -TimeoutSec 2).workerOnline){break}}catch{}
 }
 if($i -eq 40){throw 'Startup timed out. Inspect .local logs.'}
 Write-Host 'Open http://127.0.0.1:3000/'

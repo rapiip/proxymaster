@@ -1,7 +1,8 @@
 "use client";
 import dynamic from "next/dynamic";
 import { translate, navigation, descriptionsID } from "../ui/locale";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useContext } from "react";
+import { createPortal } from "react-dom";
 import { useForm } from "react-hook-form";
 import {
   LayoutDashboard,
@@ -51,17 +52,27 @@ import {
   type System,
   type Item,
   type ToastTone,
+  type ToastAction,
   type ConfirmOptions,
+  type SettingsDraft,
 } from "../ui/common";
 import { RouteMap } from "../ui/route-map";
 import { Overview } from "../ui/dashboard";
 import { PasswordForm } from "../ui/password";
+import { CheckRuns } from "../ui/check-runs";
+import { IncidentInbox } from "../ui/incidents";
+import { productName } from "../lib/brand";
 
-const loading = () => (
-  <section className="route-loading" role="status" aria-label="Loading">
-    <Skeleton rows={5} height={24} />
-  </section>
-);
+function RouteLoading() {
+  const context = useContext(Context);
+  return (
+    <section className="route-loading" role="status" aria-label={context?.t("Loading…") ?? "Loading…"}>
+      <Skeleton rows={5} height={24} />
+    </section>
+  );
+}
+const loading = () => <RouteLoading />;
+const emptySettingsDraft: SettingsDraft = { values: {}, key: "", clear: false };
 
 const Inventory = dynamic(
   () => import("../ui/inventory").then((m) => m.Inventory),
@@ -225,24 +236,34 @@ export default function Home() {
     [menu, popup] = useState(""),
     [theme, change] = useState(""),
     [cachedLang, setCachedLang] = useState("en"),
-    [toast, setToast] = useState<{ text: string; tone: ToastTone } | null>(
+    [toast, setToast] = useState<{ text: string; tone: ToastTone; action?: ToastAction } | null>(
       null,
     ),
+    [toastHosts, setToastHosts] = useState<HTMLDivElement[]>([]),
     [confirmState, setConfirmState] = useState<ConfirmState | null>(null),
     [selected, select] = useState<string[]>([]),
     [search, setSearch] = useState(""),
+    [settingsDraft, setSettingsDraft] = useState(emptySettingsDraft),
+    [checkRunId, setCheckRunId] = useState(""),
     [editor, editState] = useState<{ p?: Item; copy?: boolean }>(),
     [detail, view] = useState(""),
     menuButton = useRef<HTMLButtonElement>(null),
     sidebar = useRef<HTMLElement>(null),
+    mainContent = useRef<HTMLElement>(null),
     input = useRef<HTMLInputElement>(null),
     navTriggeredClose = useRef(false),
+    focusAfterNavigation = useRef(false),
     inventoryPresetRef = useRef<Record<string, string> | null>(null);
 
   const refresh = useCallback(() => bump((v) => v + 1), []);
 
-  const notify = useCallback((text: string, tone: ToastTone = "info") => {
-    setToast(text ? { text, tone } : null);
+  const notify = useCallback((text: string, tone: ToastTone = "info", action?: ToastAction) => {
+    setToast(text ? { text, tone, action } : null);
+  }, []);
+
+  const registerToastHost = useCallback((host: HTMLDivElement) => {
+    setToastHosts((current) => [...current, host]);
+    return () => setToastHosts((current) => current.filter((item) => item !== host));
   }, []);
 
   const confirmAction = useCallback(
@@ -260,8 +281,14 @@ export default function Home() {
   };
 
   useEffect(() => {
-    const nav = () => {
-        show(Math.max(0, paths.indexOf(location.hash.slice(1))));
+    const nav = (event?: HashChangeEvent) => {
+        const [path, query] = location.hash.slice(1).split("?");
+        const next = paths.indexOf(path);
+        if (event && next < 0 && location.hash) return;
+        const run = new URLSearchParams(query).get("run") ?? "";
+        setCheckRunId(next === 4 && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(run) ? run : "");
+        focusAfterNavigation.current = !!event;
+        show(Math.max(0, next));
         navTriggeredClose.current = true;
         drawer(false);
         popup("");
@@ -288,6 +315,7 @@ export default function Home() {
         drawer(false);
         select([]);
         setSearch("");
+        setSettingsDraft(emptySettingsDraft);
         editState(undefined);
         view("");
         popup("");
@@ -308,6 +336,13 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    if (!Object.keys(settingsDraft.values).length && !settingsDraft.key && !settingsDraft.clear) return;
+    const confirmLeave = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", confirmLeave);
+    return () => window.removeEventListener("beforeunload", confirmLeave);
+  }, [settingsDraft]);
+
+  useEffect(() => {
     if (!mobile) return;
     navTriggeredClose.current = false;
     const button = menuButton.current;
@@ -325,15 +360,26 @@ export default function Home() {
     };
   }, [mobile]);
 
+  useEffect(() => {
+    if (mobile || !focusAfterNavigation.current) return;
+    focusAfterNavigation.current = false;
+    const main = mainContent.current;
+    const target = main?.querySelector<HTMLElement>("h1") ?? main;
+    target?.focus({ preventScroll: true });
+  }, [screen, mobile, checkRunId]);
+
   const signedOut = sys === null;
   useEffect(() => {
     if (signedOut) return;
     let live = true;
+    let lastFullRead = 0;
     const stop = watch(async (signal) => {
       try {
-        const v = await api<System>("system", {}, false, signal);
+        const lightweight = Date.now() - lastFullRead < 60_000;
+        const v = await api<System>("system", { lightweight }, false, signal);
+        if (!lightweight) lastFullRead = Date.now();
         if (live) {
-          set((current) => (current === null ? null : v));
+          set((current) => current === null ? null : { ...current, ...v });
           fail("");
         }
       } catch (e) {
@@ -364,7 +410,7 @@ export default function Home() {
       localStorage.lang = sys.settings.language;
       setCachedLang(sys.settings.language);
     }
-    document.title = sys?.settings.app || "My Proxy Manager";
+    document.title = sys?.settings.app || productName;
   }, [mode, activeLang, sys]);
 
   const t = useCallback(
@@ -442,7 +488,7 @@ export default function Home() {
       if (msg) notify(msg, "success");
       return true;
     } catch (e) {
-      notify(message(e), "error");
+      notify(t(message(e)), "error");
       return false;
     }
   };
@@ -458,6 +504,7 @@ export default function Home() {
 
   const openInventoryFilter = (preset: Record<string, string>) => {
     inventoryPresetRef.current = preset;
+    setSearch("");
     go(1);
   };
 
@@ -474,6 +521,36 @@ export default function Home() {
   };
 
   const toggle = (v: string) => popup(menu === v ? "" : v);
+  const toastHost = toastHosts.at(-1);
+  const announcement = (
+    <div className={toast ? "toast toast-" + toast.tone : "toast-empty"}>
+      <div className="toast-message" role={toast?.tone === "error" ? "alert" : "status"}>
+        {toast && (
+          <>
+            {toast.tone === "success" ? (
+              <CheckCircle2 size={16} aria-hidden="true" />
+            ) : toast.tone === "error" ? (
+              <AlertCircle size={16} aria-hidden="true" />
+            ) : (
+              <Info size={16} aria-hidden="true" />
+            )}
+            <span>{toast.text}</span>
+          </>
+        )}
+      </div>
+      {toast?.action && <a href={toast.action.href} onClick={() => setToast(null)}>{toast.action.label}</a>}
+      {toast && (
+        <button
+          type="button"
+          className="icon-btn toast-dismiss"
+          aria-label={t("Dismiss message")}
+          onClick={() => setToast(null)}
+        >
+          <X size={15} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <Context.Provider
@@ -483,6 +560,7 @@ export default function Home() {
         version,
         refresh,
         notify,
+        registerToastHost,
         confirmAction,
         run,
         copyText,
@@ -494,18 +572,33 @@ export default function Home() {
         view,
         search,
         setSearch,
+        settingsDraft,
+        setSettingsDraft,
+        applySettings: (settings, keyed) => set((current) => current && { ...current, settings, keyed }),
+        checkRunId,
+        openCheckRun: (id) => { location.hash = `tester?run=${encodeURIComponent(id)}`; },
         date,
         relativeDate,
       }}
     >
-      <a className="skip-link" href="#main-content">
-        {t("Skip to main content")}
-      </a>
+      {!mobile && (
+        <a
+          className="skip-link"
+          href="#main-content"
+          onClick={(event) => {
+            event.preventDefault();
+            mainContent.current?.focus();
+          }}
+        >
+          {t("Skip to main content")}
+        </a>
+      )}
       {mobile && (
         <button
           type="button"
           className="shade"
           aria-label={t("Close navigation")}
+          tabIndex={-1}
           onClick={() => drawer(false)}
         />
       )}
@@ -540,9 +633,14 @@ export default function Home() {
                 <a
                   href={"#" + paths[i]}
                   aria-current={screen === i ? "page" : undefined}
-                  onClick={() => {
-                    navTriggeredClose.current = true;
-                    drawer(false);
+                  onClick={(event) => {
+                    if (!mobile || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    if (screen === i && location.hash === event.currentTarget.hash) {
+                      event.preventDefault();
+                      navTriggeredClose.current = true;
+                      focusAfterNavigation.current = true;
+                      drawer(false);
+                    }
                   }}
                 >
                   <Icon size={18} aria-hidden="true" />
@@ -557,6 +655,7 @@ export default function Home() {
           <div>
             <b>{t("Self-hosted")}</b>
             <small>{t(sys.online ? "Worker online" : "Worker offline")}</small>
+            <small>{t("{n} active jobs", { n: sys.activeJobs })}</small>
           </div>
         </div>
       </aside>
@@ -581,15 +680,17 @@ export default function Home() {
               go(1);
             }}
           >
-            <Search size={18} aria-hidden="true" />
             <input
               ref={input}
               type="search"
-              aria-label={t("Global proxy search")}
+              aria-label={t("Search proxies in inventory")}
               placeholder={t("Search proxies")}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            <button className="search-submit" type="submit" aria-label={t("Open inventory search")}>
+              <Search size={18} aria-hidden="true" />
+            </button>
             <kbd>Ctrl K</kbd>
           </form>
           <button
@@ -631,7 +732,7 @@ export default function Home() {
             onClick={() => toggle("Notifications")}
           >
             <Bell aria-hidden="true" />
-            {!!sys.alerts.length && <i className="dot" aria-hidden="true" />}
+            {sys.unreadIncidents > 0 && <i className="dot" aria-hidden="true" />}
           </button>
           <button
             type="button"
@@ -647,7 +748,7 @@ export default function Home() {
           </button>
         </div>
 
-        <main id="main-content" className="content">
+        <main id="main-content" className="content" ref={mainContent} tabIndex={-1}>
           {err && (
             <ErrorBox
               error={
@@ -662,9 +763,16 @@ export default function Home() {
               <Inventory key="i" />,
               <Groups key="g" />,
               <ImportView key="b" />,
-              <HistoryView key="t" />,
+              <div className="stack" key="t">
+                {checkRunId && <CheckRuns />}
+                <HistoryView />
+                {!checkRunId && <CheckRuns />}
+              </div>,
               <Intelligence key="ip" />,
-              <HistoryView monitoring key="m" />,
+              <div className="stack" key="m">
+                <HistoryView monitoring />
+                <CheckRuns />
+              </div>,
               <Rotation key="r" />,
               <ExportView key="e" />,
               <Logs key="l" />,
@@ -715,38 +823,8 @@ export default function Home() {
             </>
           ) : menu === "Change password" ? (
             <PasswordForm />
-          ) : sys.alerts.length ? (
-            sys.alerts.map((a) => (
-              <article key={a.id}>
-                <div>
-                  <div className="row">
-                    <b>{a.event}</b>
-                    <Status v={a.result} />
-                  </div>
-                  {a.details && <p>{a.details}</p>}
-                  <small>
-                    {date(a.at)}
-                    {a.pid && (
-                      <>
-                        {" · "}
-                        <button
-                          type="button"
-                          className="link inline-link"
-                          onClick={() => {
-                            popup("");
-                            view(a.pid!);
-                          }}
-                        >
-                          {a.proxy_name || a.pid.slice(0, 8)}
-                        </button>
-                      </>
-                    )}
-                  </small>
-                </div>
-              </article>
-            ))
           ) : (
-            <p>{t("No recent alerts.")}</p>
+            <IncidentInbox close={() => popup("")} />
           )}
         </Modal>
       )}
@@ -764,25 +842,7 @@ export default function Home() {
         />
       )}
 
-      {toast && (
-        <button
-          type="button"
-          role="status"
-          aria-live="polite"
-          className={"toast toast-" + toast.tone}
-          onClick={() => setToast(null)}
-        >
-          {toast.tone === "success" ? (
-            <CheckCircle2 size={16} aria-hidden="true" />
-          ) : toast.tone === "error" ? (
-            <AlertCircle size={16} aria-hidden="true" />
-          ) : (
-            <Info size={16} aria-hidden="true" />
-          )}
-          <span>{toast.text}</span>
-          <X size={15} aria-hidden="true" />
-        </button>
-      )}
+      {toastHost ? createPortal(announcement, toastHost) : announcement}
     </Context.Provider>
   );
 }

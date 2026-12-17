@@ -1,4 +1,5 @@
 import { configuration } from "./backup";
+import { cleanup } from "./cleanup";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
@@ -14,16 +15,20 @@ import {
   hash,
 } from "./db";
 import { bulk, id, ids, name, proxy, settings, type Settings } from "./schema";
-import { save, preview, where, renderExport, exportOptions } from "./inventory";
+import { save, preview, parseRows, where, renderExport, exportOptions } from "./inventory";
+import { maxTransferRecords, renderImportIssues, type ImportIssue } from "./transfer-format";
 import { detail, overview, page, system } from "./read";
 import { intel, trusted, probe } from "./network";
 import { rotation } from "./rotation";
+import { promote } from "./promote";
+import { checkRuns, enqueueCheckRun } from "./check-runs";
+import { incidents } from "./incidents";
 import { recordDirect } from "./monitor";
 export async function dispatch(
   action: string,
   b: Record<string, unknown>,
   s: Settings,
-  user: { name: string; hash: string; secret: string | null },
+  user: { name: string; hash: string; secret: string | null; geo_revision?: string },
   token: string,
 ) {
   // The encrypted key and provider URL must come from the same settings snapshot.
@@ -59,9 +64,10 @@ export async function dispatch(
     }
     case "backup":
     case "restore":
+    case "restore-preview":
       return configuration(action, b, user.hash);
     case "system":
-      return { ...(await system(s)), user: user.name, settings: s };
+      return { ...(await system(s, b.lightweight === true)), user: user.name, settings: s };
     case "overview":
       return overview(s);
     case "inventory":
@@ -89,8 +95,12 @@ export async function dispatch(
         const probeImpact = keys.some((k) =>
           ["enabled", "monitor", "minutes"].includes(k),
         );
+        if (remove) {
+          await c.query("select id from jobs where pid=any($1::uuid[]) order by id for update", [selected]);
+          await c.query("select id from proxies where id=any($1::uuid[]) order by id for update", [selected]);
+        }
         const result = remove
-          ? await c.query("delete from proxies where id=any($1) returning id", [
+          ? await c.query("delete from proxies where archived_at is null and id=any($1) returning id", [
               selected,
             ])
           : await c.query(
@@ -98,7 +108,7 @@ export async function dispatch(
                 (probeImpact ? ",revision=revision+1,due=now()" : "") +
                 "," +
                 keys.map((k, i) => k + "=$" + (i + 2)).join(",") +
-                " where id=any($1) returning id",
+                " where archived_at is null and id=any($1) returning id",
               [selected, ...Object.values(patch)],
             );
         await c.query(
@@ -130,135 +140,62 @@ export async function dispatch(
     case "preview":
       return preview(pool, z.string().parse(b.raw));
     case "import": {
-      const raw = z.string().min(1).parse(b.raw),
+      const raw = z.string().parse(b.raw),
         gid = id.nullable().parse(b.gid ?? null),
         jid = randomUUID();
-      await pool.query(
-        "insert into jobs(id,kind,payload) values($1,'Import',$2)",
-        [jid, seal({ raw, gid }, jid)],
-      );
+      check(parseRows(raw).some((row) => row.p), "At least one valid record is required");
+      await tx(async (c) => {
+        if (gid)
+          check(
+            (await c.query("select id from groups where id=$1 for key share", [gid])).rowCount,
+            "Import target group no longer exists. Choose another group and retry.",
+            404,
+          );
+        await c.query(
+          "insert into jobs(id,kind,payload) values($1,'Import',$2)",
+          [jid, seal({ raw, gid, formatVersion: 1 }, jid)],
+        );
+      });
       return { id: jid };
     }
-    case "test": {
-      const f = where(b.filter, s);
-      check(b.all === true || f.values.length > 0, "Choose proxies");
-      const r = await pool.query(
-        "insert into jobs(kind,pid) select 'Test',id from inventory where enabled and " +
-          f.sql +
-          " on conflict do nothing",
-        f.values,
+    case "import-report": {
+      const jid = id.parse(b.id);
+      const { rows: issues } = await pool.query<ImportIssue>(
+        `select i.row_number row,i.status,i.reason from import_issues i
+          join jobs j on j.id=i.jid
+          where j.id=$1 and j.kind='Import' and j.state not in ('queued','running')
+          order by i.row_number`,
+        [jid],
       );
-      return { queued: r.rowCount };
-    }
-    case "promote": {
-      const gid = id.optional().parse(b.gid),
-        groupName = gid ? "" : name.parse(b.name);
-      const rawFilter =
-        b.filter && typeof b.filter === "object"
-          ? { ...(b.filter as Record<string, unknown>) }
-          : {};
-      delete rawFilter.reliability;
-      const f = where({ ...rawFilter, reliability: "Verified" }, s);
-      return tx(async (c) => {
-        let target: { id: string; name: string } | undefined;
-        if (gid) {
-          target = (
-            await c.query("select id,name from groups where id=$1", [gid])
-          ).rows[0];
-          check(target, "Group missing", 404);
-        } else {
-          const created = await c.query(
-            "insert into groups(name) values($1) on conflict(name) do nothing returning id,name",
-            [groupName],
-          );
-          if (created.rowCount) {
-            target = created.rows[0];
-            await log(c, "Group created", groupName);
-          } else {
-            target = (
-              await c.query("select id,name from groups where name=$1", [
-                groupName,
-              ])
-            ).rows[0];
-          }
-          check(target, "Group missing", 404);
-        }
-        const matched = (
-          await c.query("select id from inventory where " + f.sql, f.values)
-        ).rows.map((r) => r.id as string);
-        check(
-          matched.length > 0,
-          "No verified proxies match the current criteria yet",
-        );
-        const updated = await c.query(
-          "update proxies set gid=$1,updated=now() where id=any($2::uuid[]) and gid is distinct from $1 returning id",
-          [target.id, matched],
-        );
-        await log(
-          c,
-          "Verified proxies saved",
-          target.name +
-            " · " +
-            (updated.rowCount ?? 0) +
-            " moved · " +
-            matched.length +
-            " verified",
-        );
-        return {
-          gid: target.id,
-          name: target.name,
-          moved: updated.rowCount ?? 0,
-          total: matched.length,
-        };
+      check(issues.length, "No row issues are available for this import", 404);
+      return new Response(renderImportIssues(issues), {
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": 'attachment; filename="import-issues.csv"',
+          "Cache-Control": "private, no-store",
+        },
       });
     }
-    case "cleanup": {
-      const mode = z
-        .enum(["disable_unreliable", "delete_offline"])
-        .parse(b.mode);
-      const rawFilter =
-        b.filter && typeof b.filter === "object"
-          ? { ...(b.filter as Record<string, unknown>) }
-          : {};
-      delete rawFilter.reliability;
-      delete rawFilter.status;
-      delete rawFilter.enabled;
-      const f =
-        mode === "disable_unreliable"
-          ? where(
-              { ...rawFilter, reliability: "Unreliable", enabled: true },
-              s,
-            )
-          : where({ ...rawFilter, status: "Offline" }, s);
-      return tx(async (c) => {
-        const matched = (
-          await c.query("select id from inventory where " + f.sql, f.values)
-        ).rows.map((r) => r.id as string);
-        if (!matched.length) return { affected: 0 };
-        const res =
-          mode === "disable_unreliable"
-            ? await c.query(
-                "update proxies set enabled=false,updated=now(),revision=revision+1 where id=any($1::uuid[]) and enabled returning id",
-                [matched],
-              )
-            : await c.query(
-                "delete from proxies where id=any($1::uuid[]) returning id",
-                [matched],
-              );
-        const affected = res.rowCount ?? 0;
-        if (affected > 0)
-          await log(
-            c,
-            mode === "disable_unreliable"
-              ? "Unreliable proxies disabled"
-              : "Offline proxies deleted",
-            affected + " proxies",
-            null,
-            mode === "delete_offline" ? "Notice" : "OK",
-          );
-        return { affected };
-      });
+    case "check-import": {
+      const jid = id.parse(b.id);
+      const { rows } = await pool.query<{ pid: string }>(
+        `select m.pid from import_members m join jobs j on j.id=m.jid
+          where j.id=$1 and j.kind='Import' and j.state='done' order by m.pid`,
+        [jid],
+      );
+      check(rows.length, "No imported proxies are available to check", 404);
+      return enqueueCheckRun({ filter: { ids: rows.map((row) => row.pid) } }, s);
     }
+    case "test":
+      return enqueueCheckRun(b, s);
+    case "check-runs":
+      return checkRuns(b.id);
+    case "incidents":
+      return incidents(b);
+    case "promote":
+      return promote(b, token);
+    case "cleanup":
+      return cleanup(b, s, token);
     case "cancel":
       return tx(async (c) => {
         const r = await c.query(
@@ -277,9 +214,9 @@ export async function dispatch(
       });
     case "direct": {
       await limit(token + "direct", 12, 60);
-      const r = await probe(s, providerKey(), AbortSignal.timeout(100000));
-      await recordDirect(r);
-      return r;
+      const r = await probe(s, providerKey(), AbortSignal.timeout(100000), undefined, undefined, undefined, user.geo_revision);
+      const at = await recordDirect(r);
+      return { ...r, at };
     }
     case "lookup":
       await limit(token + "lookup", 30, 60);
@@ -290,7 +227,18 @@ export async function dispatch(
         providerKey(),
         AbortSignal.timeout(20000),
         true,
+        user.geo_revision,
       );
+    case "export-preview": {
+      const f = where(b.filter, s);
+      const { rows } = await pool.query(
+        `select (select count(*)::int from inventory where ${f.sql}) count,
+          (select coalesce(array_agg(distinct country order by country),'{}')
+            from inventory where archived_at is null and country<>'') countries`,
+        f.values,
+      );
+      return rows[0];
+    }
     case "export": {
       const options = exportOptions.parse(b);
       if (options.mode === "include") {
@@ -304,13 +252,13 @@ export async function dispatch(
       }
       const f = where(b.filter, s),
         r = await pool.query(
-          "select name,protocol,host,port,provider,country,code,kind,identity,secret from proxies where id in (select id from inventory where " +
-            f.sql +
-            ") order by name,id limit 50001",
+          `select name,protocol,host,port,provider,country,code,kind,identity,secret
+            from proxies where id in (select id from inventory where ${f.sql})
+            order by name,id limit ${maxTransferRecords + 1}`,
           f.values,
         );
       check(
-        r.rows.length && r.rows.length <= 50000,
+        r.rows.length && r.rows.length <= maxTransferRecords,
         "Select between 1 and 50,000 proxies",
       );
       const content = renderExport(r.rows, options);
@@ -338,8 +286,8 @@ export async function dispatch(
           (await c.query("select config from settings for update")).rows[0]
             .config,
         );
-        await c.query(
-          "update settings set config=$1,secret=case when $2 then $3 else secret end",
+        const saved = await c.query(
+          "update settings set config=$1,secret=case when $2 then $3 else secret end returning secret is not null as keyed",
           [
             v,
             !!k || b.clear === true || previous.geo !== v.geo,
@@ -349,6 +297,7 @@ export async function dispatch(
         if (v.minutes !== previous.minutes)
           await c.query("update proxies set due=now() where minutes is null");
         await log(c, "Settings changed");
+        return { settings: v, keyed: saved.rows[0].keyed as boolean };
       });
     case "profiles":
     case "profile":

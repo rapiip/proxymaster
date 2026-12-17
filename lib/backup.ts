@@ -4,10 +4,28 @@ import { settings } from "./schema";
 import { trusted } from "./network";
 const context = "configuration-backup-v1";
 const tables = ["groups", "proxies", "profiles"] as const;
+const rowId = z.uuid();
+const nullableId = rowId.nullable();
 const snapshot = z.object({
-  groups: z.array(z.unknown()),
-  proxies: z.array(z.unknown()),
-  profiles: z.array(z.unknown()),
+  groups: z.array(z.looseObject({ id: rowId, name: z.string() })),
+  proxies: z.array(
+    z.looseObject({
+      id: rowId,
+      name: z.string(),
+      host: z.string(),
+      port: z.number().int().min(1).max(65535),
+      protocol: z.string(),
+      identity: z.string(),
+      gid: nullableId,
+      enabled: z.boolean(),
+      monitor: z.boolean(),
+      archived_at: z.string().nullable().optional(),
+      archived_enabled: z.boolean().nullable().optional(),
+      measurement_generation: z.number().int().nonnegative().default(0),
+      observed_geo: z.record(z.string(), z.string()).default({}),
+    }),
+  ),
+  profiles: z.array(z.looseObject({ id: rowId, name: z.string(), gid: nullableId, sticky: nullableId, config: z.record(z.string(), z.unknown()) })),
   config: settings,
   secret: z.string().nullable(),
 });
@@ -58,15 +76,43 @@ export async function configuration(
       },
     });
   }
-  check(b.confirm === "RESTORE", "Type RESTORE to replace configuration");
+  if (action === "restore") {
+    check(b.confirm === "RESTORE", "Type RESTORE to replace configuration");
+  }
   let data: z.infer<typeof snapshot>;
   try {
-    data = snapshot.parse(open(z.string().parse(b.content), context));
+    data = snapshot.parse(open(z.string().max(8_000_000).parse(b.content), context));
+    const groups = new Set(data.groups.map((group) => group.id));
+    const proxies = new Set(data.proxies.map((proxy) => proxy.id));
+    const unique = <T,>(items: T[], key: (item: T) => string) => new Set(items.map(key)).size === items.length;
+    if (groups.size !== data.groups.length || !unique(data.groups, (group) => group.name) ||
+      proxies.size !== data.proxies.length || !unique(data.proxies, (proxy) => proxy.identity) ||
+      !unique(data.profiles, (profile) => profile.id) || !unique(data.profiles, (profile) => profile.name) ||
+      data.proxies.some((proxy) => !!proxy.gid && !groups.has(proxy.gid) || !!proxy.archived_at && typeof proxy.archived_enabled !== "boolean") ||
+      data.profiles.some((profile) => !!profile.gid && !groups.has(profile.gid) || !!profile.sticky && !proxies.has(profile.sticky))) {
+      throw Error("Invalid backup relationships");
+    }
   } catch {
     throw new Problem("Invalid backup or different encryption key");
   }
   trusted(data.config.url, "CHECK_URLS");
   if (data.config.provider !== "off") trusted(data.config.geo, "GEO_URLS");
+  if (action === "restore-preview") {
+    return tx(async (c) => {
+      await c.query("set transaction isolation level repeatable read read only");
+      const { rows: [current] } = await c.query(
+        `select (select count(*)::int from groups) groups,
+                (select count(*)::int from proxies) proxies,
+                (select count(*)::int from profiles) profiles,
+                (select count(*)::int from jobs where state in ('queued','running')) pending`,
+      );
+      return {
+        format: 1,
+        backup: { groups: data.groups.length, proxies: data.proxies.length, profiles: data.profiles.length },
+        current,
+      };
+    });
+  }
   return tx(async (c) => {
     await c.query(
       "lock table settings,proxies,groups,profiles,jobs,tests in exclusive mode",
@@ -80,7 +126,7 @@ export async function configuration(
       "Pause monitoring and finish or cancel jobs before restoring",
     );
     await c.query(
-      "delete from profiles; delete from proxies; delete from groups; delete from jobs",
+      "delete from profiles; delete from proxies; delete from groups; delete from jobs; delete from check_runs",
     );
     // Only authenticated snapshots made by this installation can reach this point.
     // Table names are fixed and data is passed as a bound JSON parameter.
@@ -94,7 +140,7 @@ export async function configuration(
         [JSON.stringify(data[table])],
       );
     await c.query(
-      "update proxies set status='Unknown',ip=null,latency=null,failures=0,tested=null,success=null,failed=null,due=now(),revision=revision+1",
+      "update proxies set status='Unknown',ip=null,latency=null,failures=0,tested=null,success=null,failed=null,due=now(),revision=revision+1,observed_geo='{}',observed_geo_at=null",
     );
     await c.query("update settings set config=$1,secret=$2", [
       { ...data.config, monitor: false },

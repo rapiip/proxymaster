@@ -5,6 +5,8 @@ import { isIP } from "node:net";
 import ipaddr from "ipaddr.js";
 import { check, Problem } from "./db";
 import { list, type Settings } from "./schema";
+import { createHash } from "node:crypto";
+import { canonicalIp } from "./ip";
 
 export type Endpoint = {
   host: string;
@@ -112,10 +114,19 @@ export async function intel(
   key: string,
   signal: AbortSignal,
   bypassCache = false,
+  revision = "0",
 ) {
-  check(allowed(ip), "A public IP is required");
+  const address = canonicalIp(ip);
+  check(address && allowed(address), "A public IP is required");
   if (s.provider === "off") return {};
-  const cacheKey = s.provider + "|" + s.geo + "|" + ip;
+  const keyFingerprint = key && createHash("sha256").update(key).digest("hex");
+  const cacheKey = JSON.stringify([
+    s.provider,
+    s.geo,
+    revision,
+    keyFingerprint,
+    address,
+  ]);
   const now = Date.now();
   if (!bypassCache) {
     const hit = geoCache.get(cacheKey);
@@ -124,10 +135,10 @@ export async function intel(
   }
   const adapter = adapters[s.provider],
     u = trusted(s.geo, "GEO_URLS");
-  u.pathname = u.pathname.replace(/\/?$/, "/") + ip + adapter.suffix;
+  u.pathname = u.pathname.replace(/\/?$/, "/") + address + adapter.suffix;
   if (key) u.searchParams.set(adapter.key, key);
   const v = await transport(u, s, blank(), signal, undefined, pin);
-  const data = normalize(ip, v, s.provider, key);
+  const data = { ...normalize(address, v, s.provider, key), observed_at: new Date().toISOString() };
   if (geoCache.size >= GEO_CACHE_MAX) {
     const oldest = geoCache.keys().next().value;
     if (oldest) geoCache.delete(oldest);
@@ -142,6 +153,7 @@ export async function probe(
   p?: Endpoint,
   resolve = pin,
   ca?: Buffer,
+  geoRevision = "0",
 ): Promise<Result> {
   const t = blank();
   try {
@@ -154,14 +166,13 @@ export async function probe(
         resolve,
         ca,
       ),
-      ip = typeof v === "string" ? v : v?.ip;
-    check(
-      typeof ip === "string" && allowed(ip),
-      "Endpoint did not return a public IP",
+      ip = canonicalIp(typeof v === "string" ? v : v?.ip);
+    check(ip && allowed(ip), "Endpoint did not return a public IP");
+    const geo = await intel(ip, s, key, signal, false, geoRevision).catch(
+      () => ({
+        warning: "IP provider unavailable",
+      }),
     );
-    const geo = await intel(ip, s, key, signal).catch(() => ({
-      warning: "IP provider unavailable",
-    }));
     return { ...t, ok: true, ip, geo, error: null };
   } catch (e) {
     return {

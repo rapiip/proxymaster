@@ -64,6 +64,17 @@ try {
   assert.equal(d.item.status, "Offline");
   assert.match(d.latest.error, /restricted/);
   assert.equal(Number((await api("overview")).stats.checks), 1);
+  const cleanup = await api("cleanup", {
+    operation: "preview",
+    scope: "filtered",
+    filter: { ids: [id] },
+    mode: "archive_offline",
+  });
+  assert.equal(cleanup.count, 1);
+  assert.equal((await api("cleanup", { operation: "execute", id: cleanup.id, confirm: 1 })).affected, 1);
+  assert.equal((await api("inventory", { filter: { ids: [id] } })).count, 0);
+  await api("cleanup", { operation: "restore", ids: [id] });
+  assert.equal((await api("inventory", { filter: { ids: [id] } })).count, 1);
   const content = await api("backup", { password });
   await api("restore", { password, confirm: "RESTORE", content });
   await api("system", {}, 401);

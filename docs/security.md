@@ -23,7 +23,7 @@ Berikan pembatasan egress tambahan di VPS dan mesin proxy. Proxy jarak jauh meng
 
 ## Backup konfigurasi
 
-Di Settings masukkan password admin, unduh .mpm dan simpan MASTER_KEY terpisah. Restore memerlukan kunci sama dan endpoint yang masih diizinkan. Hentikan monitoring, selesaikan atau batalkan antrean, buat backup penuh, pilih file dan ketik RESTORE. Pemulihan transaksional mengganti grup, proxy, profil dan pengaturan, menghapus pengukuran proxy dan pekerjaan, serta mempertahankan akun, log dan riwayat langsung. Semua sesi dicabut. Masuk kembali, periksa konfigurasi dan aktifkan monitoring bila siap. Gunakan dump penuh untuk konfigurasi yang melampaui 8 MB.
+Di Settings masukkan password admin, unduh .mpm dan simpan MASTER_KEY terpisah. Restore memerlukan kunci sama dan endpoint yang masih diizinkan. Hentikan monitoring, selesaikan atau batalkan antrean, buat backup penuh, pilih file dan klik Verify backup. Tinjau jumlah grup, proxy dan profil pada cadangan serta instalasi saat ini. Jika hasil cocok dan antrean kosong, ketik RESTORE. Pemulihan transaksional mengganti grup, proxy, profil dan pengaturan, menghapus pengukuran proxy dan pekerjaan, serta mempertahankan akun, log dan riwayat langsung. Semua sesi dicabut. Masuk kembali, periksa konfigurasi dan aktifkan monitoring bila siap. Gunakan dump penuh untuk konfigurasi yang melampaui 8 MB.
 
 ## Backup PostgreSQL lengkap
 
@@ -38,4 +38,4 @@ Backup menolak menimpa berkas. Bila perintah gagal, buang hasil parsial. Gunakan
 
 Untuk PostgreSQL mandiri, sediakan pg_dump, createdb, pg_restore dan psql versi 17 atau kompatibel di PATH, set NATIVE_PG=yes dan DATABASE_URL akun operator yang berhak membuat database. Gunakan perintah npm yang sama. Setelah verifikasi, arahkan DATABASE_URL ke database baru, jalankan migrasi dan restart proses. Peluncur portabel selalu memakai database postgres di 55439. Untuk beralih ke hasil restore gunakan startup manual atau lakukan pengalihan nama database saat seluruh aplikasi berhenti dengan bantuan administrator PostgreSQL.
 
-Simpan beberapa versi cadangan di luar host, batasi akses, dan uji pemulihan berkala. Tetapkan retensi riwayat sesuai kebutuhan. Aplikasi tidak menghapus proxy otomatis atau memangkas riwayat secara diam-diam.
+Simpan beberapa versi cadangan di luar host, batasi akses, dan uji pemulihan berkala. Worker mengikuti dua pengaturan retensi. Riwayat mentah, pekerjaan terminal dan event disimpan 30 hari secara default. Ringkasan per jam disimpan tanpa batas hingga operator menetapkan batasnya. Cleanup memerlukan pratinjau dan konfirmasi operator.

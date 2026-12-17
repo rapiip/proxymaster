@@ -12,6 +12,7 @@ import {
 } from "../../../lib/db";
 import { settings } from "../../../lib/schema";
 import { dispatch } from "../../../lib/service";
+import { maxRequestBytes } from "../../../lib/transfer-format";
 export const runtime = "nodejs";
 async function body(req: NextRequest) {
   check(
@@ -27,7 +28,7 @@ async function body(req: NextRequest) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.length;
-    if (size > 8 * 1024 * 1024) {
+    if (size > maxRequestBytes) {
       void reader.cancel().catch(() => {});
       throw new Problem("Split requests larger than 8 MiB", 413);
     }
@@ -59,7 +60,7 @@ export async function POST(
     const { action } = await ctx.params,
       secure = origin.startsWith("https:"),
       cookie = secure ? "__Host-manager" : "manager",
-      token = digest(req.cookies.get(cookie)?.value || "");
+      session = req.cookies.get(cookie)?.value ?? "";
     if (action === "login") {
       await limit("login", Number(process.env.LOGIN_LIMIT || 8), 60);
       const v = z
@@ -93,9 +94,11 @@ export async function POST(
       });
       return r;
     }
+    check(/^[a-f0-9]{64}$/.test(session), "Sign in required", 401);
+    const token = digest(session);
     const user = (
       await pool.query(
-        "select u.name,u.hash,s.config,s.secret from sessions join users u on uid=u.id cross join settings s where token=$1 and expires>now()",
+        "select u.name,u.hash,s.config,s.secret,s.geo_revision from sessions join users u on uid=u.id cross join settings s where token=$1 and expires>now()",
         [token],
       )
     ).rows[0];
@@ -125,10 +128,11 @@ export async function POST(
       });
     return response;
   } catch (e) {
-    if (e instanceof Problem) return json({ error: e.message }, e.status);
+    if (e instanceof Problem) return json({ error: e.message, code: "request_rejected" }, e.status);
     if (e instanceof z.ZodError)
       return json(
         {
+          code: "invalid_input",
           error: e.issues
             .map((i) => i.path.join(".") + " " + i.message)
             .join(", ")
@@ -140,6 +144,7 @@ export async function POST(
     if (code === "23505" || code === "23503")
       return json(
         {
+          code: "conflicting_record",
           error:
             "Duplicate entry or missing related record. Refresh and check your selection.",
         },
@@ -151,6 +156,7 @@ export async function POST(
     );
     return json(
       {
+        code: "service_unavailable",
         error:
           "Service unavailable. Check database, migration and worker configuration.",
       },

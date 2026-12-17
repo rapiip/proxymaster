@@ -45,6 +45,12 @@ async function run() {
 end $$;
 grant usage on schema public to manager_app;
 grant select,insert,update,delete on users,sessions,limits,settings,groups,proxies,tests,profiles,events,jobs,hourly to manager_app;
+grant select,insert,delete on cleanup_plans to manager_app;
+grant select,insert,delete on import_issues to manager_app;
+grant select,insert on import_members to manager_app;
+grant select,insert,update,delete on check_runs to manager_app;
+grant select,insert,update,delete on incidents to manager_app;
+grant select,insert,update,delete on proxy_rollups to manager_app;
 grant select on inventory to manager_app;
 grant usage,select on all sequences in schema public to manager_app`);
         }

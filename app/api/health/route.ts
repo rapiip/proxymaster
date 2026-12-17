@@ -1,23 +1,21 @@
 import { NextResponse } from "next/server";
-import { pool } from "../../../lib/db";
+import { readiness } from "../../../lib/readiness";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
+  const headers = { "Cache-Control": "no-store" };
   try {
-    const r = await pool.query(
-      "select coalesce(heartbeat>now()-interval '30 seconds',false) as online from settings where id=1",
-    );
-    const workerOnline = Boolean(r.rows[0]?.online);
+    const state = await readiness();
     return NextResponse.json(
-      { ok: true, database: true, workerOnline },
-      { status: 200, headers: { "Cache-Control": "no-store" } },
+      { ok: state.configured, database: true, ...state },
+      { status: state.configured ? 200 : 503, headers },
     );
   } catch {
     return NextResponse.json(
-      { ok: false, database: false, workerOnline: false },
-      { status: 503, headers: { "Cache-Control": "no-store" } },
+      { ok: false, database: false, configured: false, workerOnline: false, lastSuccessfulTick: null },
+      { status: 503, headers },
     );
   }
 }
